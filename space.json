@@ -1,0 +1,8 @@
+{
+  "description": "Muse usage and billing dashboard showing remaining quota, daily usage, trends and cloud storage.",
+  "entry": "client/dist/index.html",
+  "name": "用量与账单 Muse",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "yong-liang-yu-zhang-dan"
+}
