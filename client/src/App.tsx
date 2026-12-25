@@ -690,7 +690,7 @@ export function App() {
               onRefresh={() => { blip(sound); startSync(false); }} />
             <ExtraCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} />
             <DeltaCard history={history} cardStyle={cardStyle} now={now} t={t} lang={lang} />
-            <HistoryCard history={history} cardStyle={cardStyle} sound={sound} t={t} lang={lang} accent={accent} accentText={accentText} />
+            <HistoryCard history={history} cardStyle={cardStyle} sound={sound} t={t} lang={lang} dark={dark} />
             <CloudCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} dark={dark} />
             <MediaCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} />
             <SettingsCard
@@ -854,7 +854,7 @@ function ExtraCard({ snap, history, cardStyle, t, lang }: { snap: Snapshot; hist
     <Card cardStyle={cardStyle} title={t.extraTitle}
       right={<span className="text-sm font-medium tabular-nums" style={{ color: snap.extraUsedPct >= 90 ? "#ff3b30" : "#248a3d" }}>{t.usedPct(trim(snap.extraUsedPct))}</span>}>
       <div className="flex flex-wrap items-baseline gap-x-3">
-        <p className="text-[34px] font-medium leading-tight tabular-nums">{fmtTokens(snap.extraRemainingTokens, lang)}</p>
+        <p className="text-[26px] font-medium leading-tight tabular-nums">{fmtTokens(snap.extraRemainingTokens, lang)}</p>
         <p className="text-[15px] text-[var(--sub)]">{t.tokenRemaining}</p>
       </div>
       {/* Remaining-proportion fill, color follows usage green→yellow→red
@@ -919,19 +919,21 @@ function DeltaCard({ history, cardStyle, now, t, lang }: { history: HistoryPoint
   );
 }
 
+/* One iOS system color per metric (light / dark): the bars and the
+   selected tab capsule share it, so each metric has its own color. */
 const METRICS = [
-  { key: "cloud", labelKey: "metricCloud", color: null, get: (hh: HistoryPoint) => hh.cloudUsedGb, fmt: (v: number) => `${trim2(v)} GiB` },
-  { key: "weekly", labelKey: "metricWeekly", color: "#0a84ff", get: (hh: HistoryPoint) => hh.weeklyUsedPct, fmt: (v: number) => `${trim(v)}%` },
-  { key: "extra", labelKey: "metricExtra", color: "#8e8e93", get: (hh: HistoryPoint) => hh.extraRemainingTokens / 1e8, fmt: (v: number, lang: Lang) => (lang === "en" ? `${trim2(v / 10)}B` : `${trim2(v)} 亿`) },
-  { key: "media", labelKey: "metricMedia", color: "#30d158", get: (hh: HistoryPoint) => hh.imageFiles + hh.videoFiles, fmt: (v: number, lang: Lang) => STR[lang].files(Math.round(v)) },
+  { key: "cloud", labelKey: "metricCloud", color: ["#007aff", "#0a84ff"], get: (hh: HistoryPoint) => hh.cloudUsedGb, fmt: (v: number) => `${trim2(v)} GiB` },
+  { key: "weekly", labelKey: "metricWeekly", color: ["#ff9500", "#ff9f0a"], get: (hh: HistoryPoint) => hh.weeklyUsedPct, fmt: (v: number) => `${trim(v)}%` },
+  { key: "extra", labelKey: "metricExtra", color: ["#af52de", "#bf5af2"], get: (hh: HistoryPoint) => hh.extraRemainingTokens / 1e8, fmt: (v: number, lang: Lang) => (lang === "en" ? `${trim2(v / 10)}B` : `${trim2(v)} 亿`) },
+  { key: "media", labelKey: "metricMedia", color: ["#34c759", "#30d158"], get: (hh: HistoryPoint) => hh.imageFiles + hh.videoFiles, fmt: (v: number, lang: Lang) => STR[lang].files(Math.round(v)) },
 ] as const;
 
-function HistoryCard({ history, cardStyle, sound, t, lang, accent, accentText }: { history: HistoryPoint[]; cardStyle: React.CSSProperties; sound: boolean; t: Str; lang: Lang; accent: string; accentText: string }) {
+function HistoryCard({ history, cardStyle, sound, t, lang, dark }: { history: HistoryPoint[]; cardStyle: React.CSSProperties; sound: boolean; t: Str; lang: Lang; dark: boolean }) {
   const [metricKey, setMetricKey] = useState<(typeof METRICS)[number]["key"]>("cloud");
   const [sel, setSel] = useState<number | null>(null);
   const metric = METRICS.find((m) => m.key === metricKey) ?? METRICS[0];
   const metricLabel = t[metric.labelKey];
-  const metricColor = metric.color ?? accent;
+  const colorOf = (m: (typeof METRICS)[number]) => (dark ? m.color[1] : m.color[0]);
   const points = history.slice(-24);
   const values = points.map(metric.get);
   const min = values.length ? Math.min(...values) : 0;
@@ -944,14 +946,22 @@ function HistoryCard({ history, cardStyle, sound, t, lang, accent, accentText }:
   return (
     <Card cardStyle={cardStyle} title={t.historyTitle}>
       <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label={t.metricGroupAria}>
-        {METRICS.map((m) => (
-          <button key={m.key} type="button" aria-label={t[m.labelKey]} aria-pressed={metricKey === m.key}
-            onClick={() => { blip(sound); setMetricKey(m.key); setSel(null); }}
-            className={`rounded-full px-3.5 py-1.5 text-sm ${metricKey === m.key ? "font-medium" : "bg-[var(--chip)] text-[var(--sub)]"}`}
-            style={metricKey === m.key ? { background: accent, color: accentText } : undefined}>
-            {t[m.labelKey]}
-          </button>
-        ))}
+        {METRICS.map((m) => {
+          const active = metricKey === m.key;
+          return (
+            <button key={m.key} type="button" aria-label={t[m.labelKey]} aria-pressed={active}
+              onClick={() => { blip(sound); setMetricKey(m.key); setSel(null); }}
+              className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm ${active ? "font-medium text-white" : "bg-[var(--chip)] text-[var(--sub)]"}`}
+              style={active ? { background: colorOf(m) } : undefined}>
+              <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full"
+                style={{
+                  background: active ? "#ffffff" : colorOf(m),
+                  opacity: active ? 0.9 : 1,
+                }} />
+              {t[m.labelKey]}
+            </button>
+          );
+        })}
       </div>
       {points.length < 2 || !selPoint ? (
         <p className="text-[15px] leading-relaxed text-[var(--sub)]">{t.historyTooFew}</p>
@@ -968,7 +978,7 @@ function HistoryCard({ history, cardStyle, sound, t, lang, accent, accentText }:
                   onClick={() => { blip(sound); setSel(i); }}
                   className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1">
                   <span className="w-full max-w-9 rounded-t-[4px]"
-                    style={{ height: `${heightPct}%`, background: metricColor, opacity: i === selIdx ? 1 : 0.42 }} />
+                    style={{ height: `${heightPct}%`, background: colorOf(metric), opacity: i === selIdx ? 1 : 0.42 }} />
                   <span className={`h-4 text-[10px] tabular-nums ${i === selIdx ? "font-semibold" : "text-[var(--dim2)]"}`}>
                     {i % labelEvery === 0 || i === points.length - 1 ? fmtTime(p.syncedAt, lang) : ""}
                   </span>
@@ -1009,7 +1019,7 @@ function CloudCard({ snap, history, cardStyle, t, lang, dark }: { snap: Snapshot
   const colors = sorted.map((b) => cloudColor(b.label, CLOUD_LABEL_COLORS[b.label] ? 0 : spare++, dark));
   return (
     <Card cardStyle={cardStyle} title={t.cloudTitle}>
-      <p className="text-[15px] text-[var(--sub)]">{t.cloudRemaining} <span className="text-[30px] font-medium tabular-nums text-[var(--ink)]">{trim2(remaining)} <span className="text-[18px] font-medium">GiB</span></span></p>
+      <p className="text-[15px] text-[var(--sub)]">{t.cloudRemaining} <span className="text-[24px] font-medium tabular-nums text-[var(--ink)]">{trim2(remaining)} <span className="text-[15px] font-medium">GiB</span></span></p>
       <p className="text-sm tabular-nums text-[var(--dim2)]">
         {t.cloudUsedOf(trim2(snap.cloudUsedGb), trim2(snap.cloudTotalGb), trim(pct))}
         {prev && <> · {t.vsLast} {signed(fmtMb(Math.abs(deltaMb)), deltaMb, lang)}</>}
@@ -1046,12 +1056,12 @@ function MediaCard({ snap, history, cardStyle, t, lang }: { snap: Snapshot; hist
       <div className="grid grid-cols-2 gap-3">
         <div className="rounded-xl bg-[var(--chip)] p-4">
           <p className="text-sm text-[var(--dim2)]">{t.images}</p>
-          <p className="mt-1 text-[22px] font-medium tabular-nums">{snap.imageFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
+          <p className="mt-1 text-[20px] font-medium tabular-nums">{snap.imageFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
           {prev && <p className="mt-1 text-sm tabular-nums text-[var(--dim2)]">{t.vsLast} {signed(t.files(Math.abs(snap.imageFiles - prev.imageFiles)), snap.imageFiles - prev.imageFiles, lang)}</p>}
         </div>
         <div className="rounded-xl bg-[var(--chip)] p-4">
           <p className="text-sm text-[var(--dim2)]">{t.videos}</p>
-          <p className="mt-1 text-[22px] font-medium tabular-nums">{snap.videoFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
+          <p className="mt-1 text-[20px] font-medium tabular-nums">{snap.videoFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
           {prev && <p className="mt-1 text-sm tabular-nums text-[var(--dim2)]">{t.vsLast} {signed(t.files(Math.abs(snap.videoFiles - prev.videoFiles)), snap.videoFiles - prev.videoFiles, lang)}</p>}
         </div>
       </div>
