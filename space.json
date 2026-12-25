@@ -7,14 +7,6 @@
   "slug": "yong-liang-yu-zhang-dan",
   "targets": [
     "mobile",
-    "desktop",
-    "widget"
-  ],
-  "widgets": [
-    {
-      "id": "usage",
-      "name": "用量与账单",
-      "refreshMinutes": 15
-    }
+    "desktop"
   ]
 }
