@@ -15,6 +15,13 @@
       "when": 1798081691554,
       "tag": "0002_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798186921646,
+      "tag": "0003_add_settings_table",
+      "breakpoints": true
     }
   ]
 }
