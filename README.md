@@ -41,6 +41,7 @@
 - 🌙 **明暗自动适配**：默认实时跟随系统，另有浅色/深色手动档
 - 🌐 **中英双语**：顶栏中 / EN 一键切换，全界面覆盖
 - 🔄 **自动/下拉刷新**：打开自动同步、下拉刷新、主卡小刷新胶囊，同步状态行完成后自动隐藏
+- 📱 **桌面小组件**：`usage` 小组件放桌面一眼看本周剩余百分比渐变圈 + 额外额度，15 分钟自动刷新；访客打开只显示拦截提示，看不到你的数据
 - 🔐 **零凭据**：不填接口、不填密码；明暗/语言持久化保存在 Space 自己的数据库（仅所有者可读），不靠浏览器缓存
 
 ### 数据从哪来（如实说明）
@@ -89,6 +90,7 @@ A usage & billing dashboard that runs as a **Muse Space**: flat black/white iOS-
 - 🌙 **Auto light/dark**: follows the system in real time by default, with manual light/dark options
 - 🌐 **Bilingual**: 中 / EN toggle in the header, full UI coverage
 - 🔄 **Auto / pull-to-refresh**: syncs on open, pull down to refresh, status line auto-hides when done
+- 📱 **Home-screen widget**: the `usage` widget shows the weekly-remaining gradient ring + extra credit at a glance, auto-refreshing every 15 minutes; guests only see a blocked notice, never your data
 - 🔐 **Zero credentials**: nothing to configure; mode/language persist in the Space database (owner-only), not browser cache
 
 ### Where the data comes from (honestly)
