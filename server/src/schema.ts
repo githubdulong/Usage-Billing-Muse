@@ -16,3 +16,13 @@ export const snapshots = sqliteTable("snapshots", {
   mediaMb: real("media_mb").notNull().default(0),
   plans: text("plans").notNull().default("[]"),
 });
+
+// Owner's appearance settings, persisted server-side so they survive
+// webview cache clears and device changes. Singleton row id=1.
+export const settings = sqliteTable("settings", {
+  id: integer("id").primaryKey(),
+  lang: text("lang", { enum: ["zh", "en"] }).notNull().default("zh"),
+  mode: text("mode", { enum: ["auto", "light", "dark"] }).notNull().default("auto"),
+  sound: integer("sound").notNull().default(1),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
