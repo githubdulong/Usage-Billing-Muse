@@ -57,6 +57,18 @@ function parseJson<T>(raw: string, fallback: T): T {
 
 type SnapshotValues = z.infer<typeof saveRequest>;
 
+/* Usage/billing data is the owner's alone. The owner's page, their Muse
+   and the hourly schedule arrive with viewer.isOwner true. A call with no
+   viewer at all is internal dispatch the platform itself validated — the
+   sync task callback into saveSnapshot, a helper the owner's Muse handed
+   work to, the widget host — never an outside party: anyone else who can
+   reach the Space (a shared connection, a share link) always carries a
+   verified non-owner viewer, and those callers get nothing and can
+   neither forge snapshots nor start a sync. */
+function canAccess(ctx: Ctx): boolean {
+  return !ctx.viewer || ctx.viewer.isOwner === true;
+}
+
 async function insertSnapshot(ctx: Ctx, args: SnapshotValues) {
   const db = ctx.db<typeof schema>();
   const inserted = await db.insert(schema.snapshots).values({
@@ -151,6 +163,7 @@ export const Actions = {
       history: z.array(historyItem),
     }),
     async handler(ctx) {
+      if (!canAccess(ctx)) return { snapshot: null, snapshotCount: 0, history: [] };
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.snapshots).orderBy(desc(schema.snapshots.id)).limit(72);
       const all = await db.select({ id: schema.snapshots.id }).from(schema.snapshots);
@@ -194,6 +207,9 @@ export const Actions = {
     request: saveRequest,
     response: z.object({ ok: z.boolean(), syncedAt: z.string(), snapshotCount: z.number() }),
     async handler(ctx, args) {
+      if (!canAccess(ctx)) {
+        return { ok: false, syncedAt: new Date().toISOString(), snapshotCount: 0 };
+      }
       const saved = await insertSnapshot(ctx, args);
       return { ok: true, ...saved };
     },
@@ -209,6 +225,9 @@ export const Actions = {
       taskId: z.string().nullable(),
     }),
     async handler(ctx) {
+      if (!canAccess(ctx)) {
+        return { ok: false, message: "只有空间所有者能同步用量。", taskId: null };
+      }
       // Subscription is measured directly (fast, deterministic parse).
       // Disk/media can only be measured by the agent task: the privileged
       // worker's filesystem is isolated (only a workspace subtree, ~3.9
@@ -249,6 +268,7 @@ export const Actions = {
       returnContractStatus: z.string(),
     }),
     async handler(ctx, args) {
+      if (!canAccess(ctx)) return { status: "unknown", returnContractStatus: "" };
       const st = await ctx.agent.status(args.taskId);
       return {
         status: st.status,
