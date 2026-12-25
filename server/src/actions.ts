@@ -1,5 +1,6 @@
-import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc } from "drizzle-orm";
+import { contracts } from "@space/privileged";
 import * as schema from "./schema";
 
 const breakdownItem = z.object({ label: z.string(), mb: z.number().nonnegative() });
@@ -52,6 +53,92 @@ const saveRequest = z.object({
 
 function parseJson<T>(raw: string, fallback: T): T {
   try { return JSON.parse(raw) as T; } catch { return fallback; }
+}
+
+type SnapshotValues = z.infer<typeof saveRequest>;
+
+async function insertSnapshot(ctx: Ctx, args: SnapshotValues) {
+  const db = ctx.db<typeof schema>();
+  const inserted = await db.insert(schema.snapshots).values({
+    hasSubscription: args.hasSubscription ? 1 : 0,
+    weeklyUsedPct: args.weeklyUsedPct,
+    resetAt: args.resetAt,
+    extraRemainingTokens: args.extraRemainingTokens,
+    extraUsedPct: args.extraUsedPct,
+    cloudTotalGb: args.cloudTotalGb,
+    cloudUsedGb: args.cloudUsedGb,
+    cloudBreakdown: JSON.stringify(args.cloudBreakdown),
+    imageFiles: args.imageFiles,
+    videoFiles: args.videoFiles,
+    mediaMb: args.mediaMb,
+    plans: JSON.stringify(args.plans),
+  }).returning({ syncedAt: schema.snapshots.syncedAt });
+  const all = await db.select({ id: schema.snapshots.id }).from(schema.snapshots);
+  ctx.invalidateQueries();
+  return {
+    syncedAt: (inserted[0]?.syncedAt ?? new Date()).toISOString(),
+    snapshotCount: all.length,
+  };
+}
+
+/* Parse `subscription-status overview` output, e.g.:
+   The user does not have a subscription.
+   Usage: 6% of free weekly limit.
+   Weekly limit resets Jan 1 at 2:18 PM +08
+   额外的使用额度: 已使用 0%（剩余 308 亿个词元）
+   Available subscription tiers:
+   - 强力版: HKD 128.00 per month.
+   Any field that cannot be read returns null — the caller then fails the
+   sync honestly instead of writing guessed numbers. */
+const MONTHS: Record<string, number> = {
+  Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6,
+  Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12,
+};
+function parseSubscription(text: string): {
+  hasSubscription: boolean;
+  weeklyUsedPct: number;
+  resetAt: string;
+  extraRemainingTokens: number;
+  extraUsedPct: number;
+  plans: { name: string; price: string }[];
+} | null {
+  const hasSubscription = !/does not have a subscription/i.test(text);
+  const usage = /Usage:\s*([\d.]+)%/i.exec(text);
+  const reset = /resets\s+([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s*(?:([+-]\d{2})(?::?(\d{2}))?|(UTC|GMT))/i.exec(text);
+  const extra = /已使用\s*([\d.]+)%\s*[（(]\s*剩余\s*([\d,.]+)\s*(亿|万)?\s*个?词元/.exec(text)
+    ?? /extra[^0-9]*([\d.]+)%[^0-9]*([\d,.]+)\s*(billion|million)?\s*tokens?\s*(?:remaining|left)/i.exec(text);
+  if (!usage?.[1] || !reset || !extra?.[1] || !extra[2]) return null;
+  const month = MONTHS[reset[1] ?? ""];
+  if (!month) return null;
+  const day = Number(reset[2]);
+  let hour = Number(reset[3]) % 12;
+  if ((reset[5] ?? "").toUpperCase() === "PM") hour += 12;
+  const minute = Number(reset[4]);
+  const offset = reset[8] ? "+00:00" : `${reset[6]}:${reset[7] ?? "00"}`;
+  // Reset is within the coming week; pick the year that puts it ahead.
+  const now = Date.now();
+  let year = new Date(now).getUTCFullYear();
+  const iso = (y: number) =>
+    `${y}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00${offset}`;
+  if (new Date(iso(year)).getTime() < now - 12 * 3600 * 1000) year += 1;
+  const unit = extra[3] ?? "";
+  const multiplier = unit === "亿" || unit === "billion" ? 1e8 * (unit === "billion" ? 10 : 1)
+    : unit === "万" ? 1e4
+    : unit === "million" ? 1e6
+    : 1;
+  const plans: { name: string; price: string }[] = [];
+  for (const line of text.split("\n")) {
+    const m = /^-\s*(.+?)[:：]\s*(.+?)\.?$/.exec(line.trim());
+    if (m?.[1] && m[2]) plans.push({ name: m[1].trim(), price: m[2].trim() });
+  }
+  return {
+    hasSubscription,
+    weeklyUsedPct: Math.min(100, Math.max(0, Number(usage[1]))),
+    resetAt: iso(year),
+    extraRemainingTokens: Math.round(Number(extra[2].replace(/,/g, "")) * multiplier),
+    extraUsedPct: Math.min(100, Math.max(0, Number(extra[1]))),
+    plans: plans.slice(0, 6),
+  };
 }
 
 export const Actions = {
@@ -107,49 +194,107 @@ export const Actions = {
     request: saveRequest,
     response: z.object({ ok: z.boolean(), syncedAt: z.string(), snapshotCount: z.number() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const inserted = await db.insert(schema.snapshots).values({
-        hasSubscription: args.hasSubscription ? 1 : 0,
-        weeklyUsedPct: args.weeklyUsedPct,
-        resetAt: args.resetAt,
-        extraRemainingTokens: args.extraRemainingTokens,
-        extraUsedPct: args.extraUsedPct,
-        cloudTotalGb: args.cloudTotalGb,
-        cloudUsedGb: args.cloudUsedGb,
-        cloudBreakdown: JSON.stringify(args.cloudBreakdown),
-        imageFiles: args.imageFiles,
-        videoFiles: args.videoFiles,
-        mediaMb: args.mediaMb,
-        plans: JSON.stringify(args.plans),
-      }).returning({ syncedAt: schema.snapshots.syncedAt });
-      const all = await db.select({ id: schema.snapshots.id }).from(schema.snapshots);
-      ctx.invalidateQueries();
-      return {
-        ok: true,
-        syncedAt: (inserted[0]?.syncedAt ?? new Date()).toISOString(),
-        snapshotCount: all.length,
-      };
+      const saved = await insertSnapshot(ctx, args);
+      return { ok: true, ...saved };
     },
   }),
 
   refreshUsage: defineAction({
-    description: "Starts a background sync that re-reads the real subscription usage and cloud storage and saves a new snapshot.",
+    description: "Syncs real usage: measures subscription status directly, then starts a background task that measures cloud storage/media on the host and saves the new snapshot.",
+    privileged: [contracts.measureSubscription],
     request: z.object({}),
-    response: z.object({ started: z.boolean(), message: z.string() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      taskId: z.string().nullable(),
+    }),
     async handler(ctx) {
+      // Subscription is measured directly (fast, deterministic parse).
+      // Disk/media can only be measured by the agent task: the privileged
+      // worker's filesystem is isolated (only a workspace subtree, ~3.9
+      // GiB), so measuring there wrote bogus 0-value snapshots.
+      const measured = await ctx.executePrivileged(contracts.measureSubscription, {});
+      if (!measured.ok) {
+        return { ok: false, message: `订阅实测失败：${measured.error || "未知错误"}。`, taskId: null };
+      }
+      const sub = parseSubscription(measured.subscriptionText);
+      if (!sub) {
+        return { ok: false, message: `订阅实测输出无法解析，未同步。输出：${measured.subscriptionText.slice(0, 240)}`, taskId: null };
+      }
+      // No dedupeKey and allowParallel: with a dedupe key the daemon
+      // returns a recently-finished task handle without running, and the
+      // page waited on a snapshot that never came (2026-12-25, 31s+).
       const result = await ctx.agent.spawnTask(
         [
-          "同步「用量与账单」面板（slug: yong-liang-yu-zhang-dan）的真实数据，只做测量与回写，不要编造任何数字。无论数值与上次相比有没有变化，都必须回写一条新快照（页面靠新快照的同步时间判断刷新成功，数值不变也要写）：",
-          "1. 运行 `subscription-status overview`，读出：是否有订阅、免费周额度已用百分比、重置时间（转成 ISO 带年份与 +08:00，例如 2026-01-01T00:00:00+08:00）、额外额度剩余词元数（亿×100000000）与已用百分比、可用订阅档位名称与价格（档位名称与月价原文）。",
-          "2. 运行 `df -h ~` 读云空间总量与已用（GB，填数字）；运行 `du -sm ~/workspace/your_files ~/workspace/tools ~/workspace/ts-spaces ~/workspace/avatars ~/workspace/user ~/workspace/goals` 读分类占用 MB（目录不存在填 0），其余 = 已用总量换算 MB 减去分类之和（不小于 0），分类标签依次为：工作文件、工具、Space、头像资产、用户文件、目标文件、其余（系统与缓存）。",
-          "3. 统计生成媒体：`find ~/workspace/avatars ~/workspace/imagine_media -type f \\( -iname '*.webp' -o -iname '*.jpg' -o -iname '*.png' \\) 2>/dev/null | wc -l` 为图片文件数，mp4/webm/mov 同理为视频文件数；`du -sm ~/workspace/avatars ~/workspace/imagine_media 2>/dev/null` 之和为 mediaMb。",
-          "4. 把以上实测值通过 saveSnapshot 动作回写到该 Space，并确认返回 ok。任何一项读不到就如实填 0，不要用旧值或示例值填充，也不要因为数值没变就跳过回写。",
+          "同步「用量与账单」面板（slug: yong-liang-yu-zhang-dan）的磁盘数据并回写一条新快照。订阅数值已实测好，直接用下面给的值，不要改、不要重测订阅：",
+          `hasSubscription=${sub.hasSubscription}, weeklyUsedPct=${sub.weeklyUsedPct}, resetAt=${sub.resetAt}, extraRemainingTokens=${sub.extraRemainingTokens}, extraUsedPct=${sub.extraUsedPct}, plans=${JSON.stringify(sub.plans)}`,
+          "只跑这一条命令测磁盘与媒体（不要跑其他命令、不要汇报长文）：",
+          "df -k ~; du -sm ~/workspace/your_files ~/workspace/tools ~/workspace/ts-spaces ~/workspace/avatars ~/workspace/user ~/workspace/goals ~/workspace/imagine_media 2>/dev/null; find ~/workspace/avatars ~/workspace/imagine_media -type f \( -iname '*.webp' -o -iname '*.jpg' -o -iname '*.png' \) 2>/dev/null | wc -l; find ~/workspace/avatars ~/workspace/imagine_media -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) 2>/dev/null | wc -l",
+          "换算：cloudTotalGb = df 的 1K-blocks / 1048576，cloudUsedGb = df 的 Used / 1048576（都保留小数，不要取整）；cloudBreakdown 依次为 工作文件=your_files、工具=tools、Space=ts-spaces、头像资产=avatars、用户文件=user、目标文件=goals 的 du MB 值（目录缺失填 0），再加 其余（系统与缓存）= max(0, cloudUsedGb*1024 − 六类之和)；imageFiles/videoFiles 为两个 find 计数；mediaMb = avatars 与 imagine_media 的 du 之和。",
+          "把订阅数值与以上磁盘实测通过 saveSnapshot 动作回写。无论数值与上次相比有没有变化都必须回写（页面靠新快照判断同步成功）；读不到的磁盘项如实填 0，不要用旧值或示例值。",
         ].join("\n"),
-        { expectsAction: "saveSnapshot", dedupeKey: "usage-sync" },
+        { expectsAction: "saveSnapshot", allowParallel: true },
       );
       return result.ok
-        ? { started: true, message: "同步已开始，正在等待新数据落地…" }
-        : { started: false, message: "同步未能启动，稍后再试。" };
+        ? { ok: true, message: "同步已开始，正在实测磁盘占用…", taskId: result.taskId }
+        : { ok: false, message: "同步任务未能启动，稍后再试。", taskId: null };
+    },
+  }),
+
+  getSyncStatus: defineAction({
+    description: "Returns the lifecycle status of a sync task started by refreshUsage, so the page can fail fast instead of waiting out the timeout.",
+    request: z.object({ taskId: z.string().min(1).max(200) }),
+    response: z.object({
+      status: z.string(),
+      returnContractStatus: z.string(),
+    }),
+    async handler(ctx, args) {
+      const st = await ctx.agent.status(args.taskId);
+      return {
+        status: st.status,
+        returnContractStatus: st.returnContractStatus ?? "",
+      };
+    },
+  }),
+  getSettings: defineAction({
+    description: "Returns the owner's persisted appearance settings (language, light/dark mode, sound) from the server database.",
+    request: z.object({}),
+    response: z.object({
+      lang: z.enum(["zh", "en"]),
+      mode: z.enum(["auto", "light", "dark"]),
+      sound: z.boolean(),
+      persisted: z.boolean(),
+      isOwner: z.boolean(),
+    }),
+    async handler(ctx) {
+      const isOwner = ctx.viewer?.isOwner === true;
+      if (!isOwner) return { lang: "zh" as const, mode: "auto" as const, sound: true, persisted: false, isOwner };
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.settings).limit(1);
+      const row = rows[0];
+      if (!row) return { lang: "zh" as const, mode: "auto" as const, sound: true, persisted: false, isOwner };
+      return { lang: row.lang, mode: row.mode, sound: row.sound === 1, persisted: true, isOwner };
+    },
+  }),
+
+  saveSettings: defineAction({
+    description: "Persists the owner's appearance settings (language, light/dark mode, sound) to the server database; owner only.",
+    request: z.object({
+      lang: z.enum(["zh", "en"]),
+      mode: z.enum(["auto", "light", "dark"]),
+      sound: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      if (ctx.viewer?.isOwner !== true) {
+        return { ok: false, message: "只有空间所有者能修改设置。" };
+      }
+      const db = ctx.db<typeof schema>();
+      const values = { id: 1, lang: args.lang, mode: args.mode, sound: args.sound ? 1 : 0, updatedAt: new Date() };
+      await db.insert(schema.settings).values(values)
+        .onConflictDoUpdate({ target: schema.settings.id, set: values });
+      ctx.invalidateQueries();
+      return { ok: true, message: "设置已保存。" };
     },
   }),
 } satisfies ActionsModule;
