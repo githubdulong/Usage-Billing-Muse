@@ -752,19 +752,20 @@ function ringColor(t: number): string {
   return "rgb(52,199,89)";
 }
 
-/* Small light-gray capsule refresh, same as the WorkBuddy panel's main
-   card. Fixed width so switching to「同步中 Ns」never shifts the layout. */
+/* Small light-gray capsule refresh, same compact size as the WorkBuddy
+   panel's main card (~73×32). While syncing it shows the spinning icon
+   plus elapsed seconds only, inside the same fixed size. */
 function RefreshCapsule({ t, waiting, elapsedSec, onRefresh }: { t: Str; waiting: boolean; elapsedSec: number; onRefresh: () => void }) {
   return (
-    <button type="button" aria-label={t.refreshAria} disabled={waiting} onClick={onRefresh}
-      className="flex h-9 w-[7rem] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--chip)] text-sm font-medium tabular-nums text-[var(--ink)] disabled:opacity-70">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
+    <button type="button" aria-label={waiting ? t.refreshingBtn(elapsedSec) : t.refreshAria} disabled={waiting} onClick={onRefresh}
+      className="flex h-8 w-[73px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full bg-[var(--chip)] text-[13px] font-medium tabular-nums text-[var(--ink)] disabled:opacity-70">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
         className={waiting ? "animate-spin" : undefined}>
         <polyline points="23 4 23 10 17 10" />
         <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
       </svg>
-      {waiting ? t.refreshingBtn(elapsedSec) : t.refresh}
+      {waiting ? `${elapsedSec}s` : t.refresh}
     </button>
   );
 }
