@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc } from "drizzle-orm";
+import { desc, eq, lt } from "drizzle-orm";
 import { contracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -49,6 +49,9 @@ const saveRequest = z.object({
   videoFiles: z.number().int().nonnegative(),
   mediaMb: z.number().nonnegative(),
   plans: z.array(planItem).max(6),
+  // One-time token refreshUsage mints for the spawned sync task, whose
+  // callback runs with no viewer. The owner may omit it.
+  syncToken: z.string().min(1).max(200).optional(),
 });
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -58,15 +61,44 @@ function parseJson<T>(raw: string, fallback: T): T {
 type SnapshotValues = z.infer<typeof saveRequest>;
 
 /* Usage/billing data is the owner's alone. The owner's page, their Muse
-   and the hourly schedule arrive with viewer.isOwner true. A call with no
-   viewer at all is internal dispatch the platform itself validated — the
-   sync task callback into saveSnapshot, a helper the owner's Muse handed
-   work to, the widget host — never an outside party: anyone else who can
-   reach the Space (a shared connection, a share link) always carries a
-   verified non-owner viewer, and those callers get nothing and can
-   neither forge snapshots nor start a sync. */
-function canAccess(ctx: Ctx): boolean {
-  return !ctx.viewer || ctx.viewer.isOwner === true;
+   (chat or schedule delegate) arrive with viewer.isOwner true; everyone
+   else — a shared connection, a share link, or a viewer-less caller —
+   gets nothing and can neither read snapshots nor start a sync. The one
+   viewer-less path that must write is the spawned sync task's
+   saveSnapshot callback, and it proves itself with a one-time token
+   refreshUsage minted for it (hash stored, single-use, 10-minute expiry)
+   instead of missing-viewer being treated as authorized. */
+function isOwner(ctx: Ctx): boolean {
+  return ctx.viewer?.isOwner === true;
+}
+
+async function hashToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function mintSyncToken(ctx: Ctx): Promise<string> {
+  const token = crypto.randomUUID().replace(/-/g, "").slice(0, 24);
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.syncTokens).where(lt(schema.syncTokens.expiresAt, new Date()));
+  await db.insert(schema.syncTokens).values({
+    tokenHash: await hashToken(token),
+    expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+  });
+  return token;
+}
+
+async function consumeSyncToken(ctx: Ctx, token: string | undefined): Promise<boolean> {
+  if (!token) return false;
+  const db = ctx.db<typeof schema>();
+  const tokenHash = await hashToken(token);
+  const rows = await db.select().from(schema.syncTokens)
+    .where(eq(schema.syncTokens.tokenHash, tokenHash)).limit(1);
+  const row = rows[0];
+  if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return false;
+  await db.update(schema.syncTokens).set({ usedAt: new Date() })
+    .where(eq(schema.syncTokens.tokenHash, tokenHash));
+  return true;
 }
 
 async function insertSnapshot(ctx: Ctx, args: SnapshotValues) {
@@ -163,7 +195,7 @@ export const Actions = {
       history: z.array(historyItem),
     }),
     async handler(ctx) {
-      if (!canAccess(ctx)) return { snapshot: null, snapshotCount: 0, history: [] };
+      if (!isOwner(ctx)) return { snapshot: null, snapshotCount: 0, history: [] };
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.snapshots).orderBy(desc(schema.snapshots.id)).limit(72);
       const all = await db.select({ id: schema.snapshots.id }).from(schema.snapshots);
@@ -203,11 +235,11 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "Saves one freshly measured usage snapshot; called by the sync task after reading subscription status and disk usage.",
+    description: "Saves one freshly measured usage snapshot; called by the sync task with its one-time syncToken after reading subscription status and disk usage (owner may call without a token).",
     request: saveRequest,
     response: z.object({ ok: z.boolean(), syncedAt: z.string(), snapshotCount: z.number() }),
     async handler(ctx, args) {
-      if (!canAccess(ctx)) {
+      if (!isOwner(ctx) && !(await consumeSyncToken(ctx, args.syncToken))) {
         return { ok: false, syncedAt: new Date().toISOString(), snapshotCount: 0 };
       }
       const saved = await insertSnapshot(ctx, args);
@@ -225,7 +257,7 @@ export const Actions = {
       taskId: z.string().nullable(),
     }),
     async handler(ctx) {
-      if (!canAccess(ctx)) {
+      if (!isOwner(ctx)) {
         return { ok: false, message: "只有空间所有者能同步用量。", taskId: null };
       }
       // Subscription is measured directly (fast, deterministic parse).
@@ -240,6 +272,9 @@ export const Actions = {
       if (!sub) {
         return { ok: false, message: `订阅实测输出无法解析，未同步。输出：${measured.subscriptionText.slice(0, 240)}`, taskId: null };
       }
+      // The task's saveSnapshot callback runs with no viewer; this
+      // one-time token is its authorization (single-use, 10 min).
+      const syncToken = await mintSyncToken(ctx);
       // No dedupeKey and allowParallel: with a dedupe key the daemon
       // returns a recently-finished task handle without running, and the
       // page waited on a snapshot that never came (2026-12-25, 31s+).
@@ -250,7 +285,7 @@ export const Actions = {
           "只跑这一条命令测磁盘与媒体（不要跑其他命令、不要汇报长文）：",
           "df -k ~; du -sm ~/workspace/your_files ~/workspace/tools ~/workspace/ts-spaces ~/workspace/avatars ~/workspace/user ~/workspace/goals ~/workspace/imagine_media 2>/dev/null; find ~/workspace/avatars ~/workspace/imagine_media -type f \( -iname '*.webp' -o -iname '*.jpg' -o -iname '*.png' \) 2>/dev/null | wc -l; find ~/workspace/avatars ~/workspace/imagine_media -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) 2>/dev/null | wc -l",
           "换算：cloudTotalGb = df 的 1K-blocks / 1048576，cloudUsedGb = df 的 Used / 1048576（都保留小数，不要取整）；cloudBreakdown 依次为 工作文件=your_files、工具=tools、Space=ts-spaces、头像资产=avatars、用户文件=user、目标文件=goals 的 du MB 值（目录缺失填 0），再加 其余（系统与缓存）= max(0, cloudUsedGb*1024 − 六类之和)；imageFiles/videoFiles 为两个 find 计数；mediaMb = avatars 与 imagine_media 的 du 之和。",
-          "把订阅数值与以上磁盘实测通过 saveSnapshot 动作回写。无论数值与上次相比有没有变化都必须回写（页面靠新快照判断同步成功）；读不到的磁盘项如实填 0，不要用旧值或示例值。",
+          `把订阅数值与以上磁盘实测通过 saveSnapshot 动作回写，并原样带上 syncToken="${syncToken}" 参数（一次性令牌，缺了会被拒绝）。无论数值与上次相比有没有变化都必须回写（页面靠新快照判断同步成功）；读不到的磁盘项如实填 0，不要用旧值或示例值。`,
         ].join("\n"),
         { expectsAction: "saveSnapshot", allowParallel: true },
       );
@@ -268,7 +303,7 @@ export const Actions = {
       returnContractStatus: z.string(),
     }),
     async handler(ctx, args) {
-      if (!canAccess(ctx)) return { status: "unknown", returnContractStatus: "" };
+      if (!isOwner(ctx)) return { status: "unknown", returnContractStatus: "" };
       const st = await ctx.agent.status(args.taskId);
       return {
         status: st.status,
