@@ -1,0 +1,7 @@
+CREATE TABLE settings (
+  id INTEGER PRIMARY KEY,
+  lang TEXT NOT NULL DEFAULT 'zh',
+  mode TEXT NOT NULL DEFAULT 'auto',
+  sound INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
