@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 
@@ -9,59 +9,32 @@ type HistoryPoint = Usage["history"][number];
 type Lang = "zh" | "en";
 type ModePref = "auto" | "light" | "dark";
 
-const CLOUD_COLORS = ["#ff9500", "#32ade6", "#af52de", "#34c759", "#ff3b30", "#8e8e93", "#5ac8fa", "#ffcc00", "#aeaeb2"];
-const SYNC_TIMEOUT_MS = 6 * 60 * 1000;
-
-const PRESETS: { hex: string; zh: string; en: string }[] = [
-  { hex: "#007aff", zh: "蓝色", en: "Blue" },
-  { hex: "#ff9500", zh: "橙色", en: "Orange" },
-  { hex: "#af52de", zh: "紫色", en: "Purple" },
-  { hex: "#34c759", zh: "绿色", en: "Green" },
-  { hex: "#ff2d55", zh: "粉红", en: "Pink" },
-  { hex: "#32ade6", zh: "天蓝", en: "Sky" },
-  { hex: "#5856d6", zh: "靛蓝", en: "Indigo" },
-  { hex: "#ff3b30", zh: "红色", en: "Red" },
-  { hex: "#00c7be", zh: "薄荷", en: "Mint" },
-  { hex: "#bf8f00", zh: "金色", en: "Gold" },
+/* iOS system colors, one per storage category (light / dark variants),
+   like the iPhone Storage breakdown. Keyed by label so a category keeps
+   its color regardless of size ranking; unknown labels take the spare
+   palette in order. */
+const CLOUD_LABEL_COLORS: Record<string, [string, string]> = {
+  "其余（系统与缓存）": ["#5856d6", "#5e5ce6"], // indigo
+  "工作文件": ["#007aff", "#0a84ff"], // blue
+  "工具": ["#34c759", "#30d158"], // green
+  "Space": ["#ff9500", "#ff9f0a"], // orange
+  "头像资产": ["#af52de", "#bf5af2"], // purple
+  "用户文件": ["#ff2d55", "#ff375f"], // pink
+  "目标文件": ["#30b0c7", "#40c8e0"], // teal
+};
+const CLOUD_SPARE_COLORS: [string, string][] = [
+  ["#ff3b30", "#ff453a"], // red
+  ["#ffcc00", "#ffd60a"], // yellow
+  ["#00c7be", "#66d4cf"], // mint
+  ["#a2845e", "#ac8e68"], // brown
+  ["#8e8e93", "#98989f"], // gray
 ];
-
-/* ---------- color helpers ---------- */
-function normalizeHex(raw: string): string | null {
-  const s = raw.trim().replace(/^#/, "");
-  if (/^[0-9a-fA-F]{6}$/.test(s)) return `#${s.toLowerCase()}`;
-  if (/^[0-9a-fA-F]{3}$/.test(s)) return `#${s.split("").map((c) => c + c).join("").toLowerCase()}`;
-  return null;
+function cloudColor(label: string, spareIndex: number, dark: boolean): string {
+  const pair: [string, string] = CLOUD_LABEL_COLORS[label] ?? CLOUD_SPARE_COLORS[spareIndex % CLOUD_SPARE_COLORS.length] ?? ["#8e8e93", "#98989f"];
+  return dark ? pair[1] : pair[0];
 }
-function hexToHsl(hex: string): { h: number; s: number; l: number } {
-  const n = parseInt(hex.slice(1), 16);
-  const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  if (max === min) return { h: 0, s: 0, l: l * 100 };
-  const d = max - min;
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
-  else if (max === g) h = ((b - r) / d + 2) * 60;
-  else h = ((r - g) / d + 4) * 60;
-  return { h, s: s * 100, l: l * 100 };
-}
-function hslToHex(h: number, s: number, l: number): string {
-  const sn = s / 100, ln = l / 100;
-  const c = (1 - Math.abs(2 * ln - 1)) * sn;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = ln - c / 2;
-  const seg = Math.floor(h / 60) % 6;
-  const rgb = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][seg] ?? [0, 0, 0];
-  return `#${rgb.map((v) => Math.round((v + m) * 255).toString(16).padStart(2, "0")).join("")}`;
-}
-/** Clamp lightness so a too-pale / too-deep pick stays readable in both modes. */
-function calibrateAccent(hex: string, dark: boolean): string {
-  const { h, s, l } = hexToHsl(hex);
-  const sat = Math.max(s, 45);
-  const light = dark ? Math.min(72, Math.max(48, l)) : Math.min(58, Math.max(30, l));
-  return hslToHex(h, sat, light);
-}
+const SYNC_TIMEOUT_MS = 90 * 1000;
+const PULL_THRESHOLD = 52;
 
 /* ---------- local prefs (this device only) ---------- */
 function loadPref<T extends string>(key: string, fallback: T, allowed: readonly T[]): T {
@@ -69,10 +42,6 @@ function loadPref<T extends string>(key: string, fallback: T, allowed: readonly 
     const v = localStorage.getItem(key);
     return v && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
   } catch { return fallback; }
-}
-function loadHex(): string {
-  try { return normalizeHex(localStorage.getItem("usage-theme-color") ?? "") ?? "#007aff"; }
-  catch { return "#007aff"; }
 }
 function savePref(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* private mode */ }
@@ -117,42 +86,29 @@ function fmtDateTime(iso: string, lang: Lang, withSeconds = false): string {
 function fmtTime(iso: string, lang: Lang): string {
   return new Date(iso).toLocaleTimeString(localeOf(lang), { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" });
 }
-function relAgo(iso: string, now: number, lang: Lang): string {
-  const sec = Math.max(0, Math.floor((now - new Date(iso).getTime()) / 1000));
-  if (lang === "en") {
-    if (sec < 60) return `${sec}s ago`;
-    if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
-    if (sec < 86400) return `${trim(sec / 3600)}h ago`;
-    return `${trim(sec / 86400)}d ago`;
-  }
-  if (sec < 60) return `${sec} 秒前`;
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-  if (sec < 86400) return `${trim(sec / 3600)} 小时前`;
-  return `${trim(sec / 86400)} 天前`;
-}
 
 /* ---------- strings ---------- */
 const zh = {
-  lastSync: "上次同步",
   snapshots: (n: number) => `共 ${n} 条快照`,
-  notSynced: "尚未同步",
-  sync: "↻ 同步",
-  syncing: (s: number) => `同步中 ${s}s`,
-  syncAria: "立即同步",
-  langAria: "语言 / Language",
+  pullToRefresh: "下拉刷新",
+  releaseToRefresh: "松开刷新",
+  refresh: "刷新",
+  refreshingBtn: (s: number) => `同步中 ${s}s`,
+  refreshAria: "立即刷新",
   loading: "加载中…",
-  loadFail: "加载失败，请点同步重试。",
+  loadFail: "加载失败，点「刷新」或下拉重试。",
   noData: "暂无数据",
   noDataBody: "首次同步正在进行，新快照落地后这里会显示真实用量。",
-  waitingAuto: "数据已超过 15 分钟，正在自动同步，新数据落地后自动更新…",
-  waitingManual: "正在同步，等待新数据落地…",
-  waitingStarted: "同步任务已启动，正在实测订阅额度与磁盘占用，新数据落地后这里自动更新…",
+  waitingAuto: "正在自动同步，新数据落地后自动更新…",
+  waitingManual: "正在同步，新数据落地后自动更新…",
+  waitingStarted: "正在实测订阅额度与磁盘占用，新数据落地后自动更新…",
   waited: (s: number) => `（已等待 ${s} 秒）`,
   syncDone: (d: string) => `同步完成 · ${d}`,
   syncSameValues: "数值与上次相同，同步时间已更新",
   startFailSuffix: "下方仍是上次同步的数据。",
-  startError: "同步启动失败，下方仍是上次同步的数据，请稍后点「同步」重试。",
-  timeout: (d: string | null) => `同步超时：6 分钟内没等到新快照，下方仍是${d ? ` ${d}` : "旧"}的数据。点「同步」可重试，每小时自动同步也会继续。`,
+  startError: "同步失败，下方仍是上次同步的数据，点「刷新」或下拉可重试。",
+  taskFailed: "同步任务失败，下方仍是上次同步的数据，点「刷新」或下拉可重试。",
+  timeout: (d: string | null) => `同步超时：90 秒内没等到新快照，下方仍是${d ? ` ${d}` : "旧"}的数据。点「刷新」或下拉可重试，每小时自动同步也会继续。`,
   deltaCloud: "云空间",
   deltaExtra: "额外额度",
   deltaImages: "图片文件",
@@ -161,6 +117,7 @@ const zh = {
   weeklyTitle: "本周剩余用量",
   usedUp: "本周已用完",
   almostOut: "快用完了",
+  plenty: "额度充足",
   weeklyAria: (p: string) => `本周剩余 ${p}%`,
   subRemaining: "订阅额度 · 还剩",
   freeRemaining: "免费周额度 · 还剩",
@@ -195,7 +152,7 @@ const zh = {
   rowVideos: "视频文件",
   rowMedia: "媒体占用",
   pp: (v: string) => `${v} 个百分点`,
-  deltaNote: "变化由真实快照相减得出；每小时自动同步一条，手动同步也会加一条。",
+  deltaNote: "变化由真实快照相减得出；每小时自动同步一条，手动刷新也会加一条。",
   historyTitle: "同步历史趋势",
   metricCloud: "云空间已用",
   metricWeekly: "周额度已用",
@@ -222,46 +179,39 @@ const zh = {
   mediaSize: "占用空间",
   avgPerFile: "平均每文件",
   mediaNote: "为本地头像资产与生成媒体目录的实测文件数和占用，不代表生成次数；无独立生图/生视频计费台账。",
-  settingsTitle: "外观与液态玻璃",
-  themeColor: "主题颜色",
-  customColor: "自选",
-  hexAria: "主题色值（#RRGGBB）",
-  pickerAria: "取色器",
-  calibrated: "已自动校准明暗，保证可读",
+  settingsTitle: "外观",
   appearance: "明亮 / 暗黑",
   auto: "自动",
   light: "浅色",
   dark: "深色",
   autoNow: (isDark: boolean) => `跟随系统 · 当前${isDark ? "深色" : "浅色"}`,
   language: "语言",
-  opacity: "透明度",
-  blur: "模糊",
   sound: "轻音效",
   footer1: (n: number) => `数据口径：周额度、额外额度与档位价来自订阅状态实测；云空间与生成媒体来自磁盘实测；变化与趋势由 ${n} 条真实同步快照相减得出。无独立 token 明细台账，今日用量与对话/Space 分类拆分无法提供，不用示例数填充。`,
-  footer2: (sub: boolean) => `刷新方式：打开时数据超过 15 分钟自动同步，每小时静默同步一次，页面开着每分钟自动拉取新快照；手动同步会一直等到新快照落地才报完成，6 分钟未落地会明确报超时。当前${sub ? "已开通订阅" : "未开通订阅，用免费周额度"}，额外额度单独计。外观、主题色与语言只存本机。`,
+  footer2: (sub: boolean) => `刷新方式：打开时自动同步一次，页面开着每 15 分钟自动同步，每小时静默同步一次，也可点主卡右上角「刷新」或下拉刷新；同步只在新快照落地后才报完成，90 秒未落地会明确报超时。当前${sub ? "已开通订阅" : "未开通订阅，用免费周额度"}，额外额度单独计。外观、语言与音效保存在服务端，重开不丢。`,
 };
 type Str = typeof zh;
 const en: Str = {
-  lastSync: "Last synced",
   snapshots: (n) => `${n} snapshots`,
-  notSynced: "Not synced yet",
-  sync: "↻ Sync",
-  syncing: (s) => `Syncing ${s}s`,
-  syncAria: "Sync now",
-  langAria: "Language / 语言",
+  pullToRefresh: "Pull to refresh",
+  releaseToRefresh: "Release to refresh",
+  refresh: "Refresh",
+  refreshingBtn: (s) => `Syncing ${s}s`,
+  refreshAria: "Refresh now",
   loading: "Loading…",
-  loadFail: "Failed to load. Tap Sync to retry.",
+  loadFail: "Failed to load. Tap Refresh or pull down to retry.",
   noData: "No data yet",
   noDataBody: "The first sync is running; real usage will appear once the snapshot lands.",
-  waitingAuto: "Data is over 15 minutes old; auto-syncing, this page updates when the new snapshot lands…",
-  waitingManual: "Syncing, waiting for the new snapshot…",
-  waitingStarted: "Sync started; measuring subscription quota and disk usage, this page updates when the new snapshot lands…",
+  waitingAuto: "Auto-syncing; this page updates when the new snapshot lands…",
+  waitingManual: "Syncing; this page updates when the new snapshot lands…",
+  waitingStarted: "Measuring subscription quota and disk usage; this page updates when the new snapshot lands…",
   waited: (s) => ` (waited ${s}s)`,
   syncDone: (d) => `Sync complete · ${d}`,
   syncSameValues: "Values unchanged; sync time updated",
   startFailSuffix: "Showing the last synced data below.",
-  startError: "Could not start sync. Showing the last synced data below; tap Sync to retry.",
-  timeout: (d) => `Sync timed out: no new snapshot within 6 minutes. Below is still ${d ? `the ${d}` : "the old"} data. Tap Sync to retry; the hourly auto-sync keeps running.`,
+  startError: "Sync failed. Showing the last synced data below; tap Refresh or pull down to retry.",
+  taskFailed: "Sync task failed. Showing the last synced data below; tap Refresh or pull down to retry.",
+  timeout: (d) => `Sync timed out: no new snapshot within 90 seconds. Below is still ${d ? `the ${d}` : "the old"} data. Tap Refresh or pull down to retry; the hourly auto-sync keeps running.`,
   deltaCloud: "Cloud storage",
   deltaExtra: "Extra credit",
   deltaImages: "Image files",
@@ -270,6 +220,7 @@ const en: Str = {
   weeklyTitle: "Weekly quota remaining",
   usedUp: "Used up this week",
   almostOut: "Almost out",
+  plenty: "Plenty left",
   weeklyAria: (p) => `${p}% of weekly quota remaining`,
   subRemaining: "Subscription quota · remaining",
   freeRemaining: "Free weekly quota · remaining",
@@ -304,7 +255,7 @@ const en: Str = {
   rowVideos: "Video files",
   rowMedia: "Media size",
   pp: (v) => `${v} pts`,
-  deltaNote: "Changes are differences between real snapshots; one is added every hour and on each manual sync.",
+  deltaNote: "Changes are differences between real snapshots; one is added every hour and on each manual refresh.",
   historyTitle: "Sync history",
   metricCloud: "Cloud used",
   metricWeekly: "Weekly used",
@@ -331,23 +282,16 @@ const en: Str = {
   mediaSize: "Size on disk",
   avgPerFile: "Average per file",
   mediaNote: "Measured file counts and size in the local avatar and generated-media folders; not a generation count. There is no separate image/video billing ledger.",
-  settingsTitle: "Appearance & glass",
-  themeColor: "Theme color",
-  customColor: "Custom",
-  hexAria: "Theme color value (#RRGGBB)",
-  pickerAria: "Color picker",
-  calibrated: "Lightness auto-adjusted for readability",
+  settingsTitle: "Appearance",
   appearance: "Light / dark",
   auto: "Auto",
   light: "Light",
   dark: "Dark",
   autoNow: (isDark) => `Follows system · currently ${isDark ? "dark" : "light"}`,
   language: "Language",
-  opacity: "Opacity",
-  blur: "Blur",
   sound: "Soft sound",
   footer1: (n) => `How to read this: weekly quota, extra credit and plan prices come from measured subscription status; cloud storage and generated media from measured disk usage; changes and trends are differences across ${n} real sync snapshots. There is no separate token ledger, so today's usage and chat/Space splits can't be provided and are never filled with sample numbers.`,
-  footer2: (sub) => `Refreshing: opening the page auto-syncs when data is over 15 minutes old, a silent sync runs hourly, and an open page pulls new snapshots every minute; a manual sync only reports done once a new snapshot lands, and reports a timeout after 6 minutes. Currently ${sub ? "subscribed" : "not subscribed, on the free weekly quota"}; extra credit is counted separately. Appearance, theme color and language are stored on this device only.`,
+  footer2: (sub) => `Refreshing: opening the page auto-syncs once, an open page auto-syncs every 15 minutes, a silent sync runs hourly, and you can tap Refresh on the main card or pull down to refresh; a sync only reports done once a new snapshot lands, and reports a timeout after 90 seconds. Currently ${sub ? "subscribed" : "not subscribed, on the free weekly quota"}; extra credit is counted separately. Appearance, language and sound are stored on the server and survive reopening.`,
 };
 const STR: Record<Lang, Str> = { zh, en };
 
@@ -368,11 +312,13 @@ function blip(enabled: boolean) {
 }
 
 type SyncDeltas = { cloudMb: number; extra: number; img: number; vid: number };
+/* show=false: silent auto-sync — the status row only appears for
+   pull/manual refresh (and for failures), then auto-hides. */
 type SyncState =
   | { kind: "idle" }
-  | { kind: "waiting"; code: "auto" | "manual" | "started" }
-  | { kind: "success"; at: string; deltas: SyncDeltas | null }
-  | { kind: "error"; code: "startFail" | "startError" | "timeout"; serverMsg?: string; at?: string | null };
+  | { kind: "waiting"; code: "auto" | "manual" | "started"; show: boolean }
+  | { kind: "success"; at: string; deltas: SyncDeltas | null; show: boolean }
+  | { kind: "error"; code: "startFail" | "startError" | "timeout" | "taskFailed"; serverMsg?: string; at?: string | null; show: boolean };
 
 function syncText(sync: Exclude<SyncState, { kind: "idle" }>, t: Str, lang: Lang): string {
   if (sync.kind === "waiting") {
@@ -381,6 +327,7 @@ function syncText(sync: Exclude<SyncState, { kind: "idle" }>, t: Str, lang: Lang
   if (sync.kind === "error") {
     if (sync.code === "startFail") return `${sync.serverMsg ?? ""}${t.startFailSuffix}`;
     if (sync.code === "startError") return t.startError;
+    if (sync.code === "taskFailed") return t.taskFailed;
     return t.timeout(sync.at ? fmtDateTime(sync.at, lang, true) : null);
   }
   const parts: string[] = [];
@@ -394,29 +341,77 @@ function syncText(sync: Exclude<SyncState, { kind: "idle" }>, t: Str, lang: Lang
   return `${t.syncDone(fmtDateTime(sync.at, lang, true))} · ${parts.length ? parts.join(lang === "en" ? ", " : "、") : t.syncSameValues}`;
 }
 
+/* iOS activity indicator: 12 spokes fading around the circle. While
+   pulling it rotates with the drag; while syncing it steps around. */
+function PullSpinner({ progress, spinning }: { progress: number; spinning: boolean }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0"
+      style={spinning
+        ? { animation: "ptr-spin 0.9s steps(12) infinite" }
+        : { transform: `rotate(${progress * 270}deg)` }}>
+      <style>{"@keyframes ptr-spin { to { transform: rotate(360deg); } }"}</style>
+      {Array.from({ length: 12 }, (_, i) => (
+        <line key={i} x1="12" y1="2.5" x2="12" y2="6.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"
+          opacity={0.12 + (i / 11) * 0.88} transform={`rotate(${i * 30} 12 12)`} />
+      ))}
+    </svg>
+  );
+}
+
 export function App() {
-  const [opacity, setOpacity] = useState(50);
-  const [blur, setBlur] = useState(14);
-  const [sound, setSound] = useState(true);
+  const [sound, setSound] = useState(() => loadPref("usage-sound", "on", ["on", "off"] as const) === "on");
   const [sync, setSync] = useState<SyncState>({ kind: "idle" });
   const [now, setNow] = useState(() => Date.now());
   const [lang, setLang] = useState<Lang>(() => loadPref("usage-lang", "zh", ["zh", "en"] as const));
   const [modePref, setModePref] = useState<ModePref>(() => loadPref("usage-appearance", "auto", ["auto", "light", "dark"] as const));
-  const [themeHex, setThemeHex] = useState<string>(() => loadHex());
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches);
   const autoRefreshed = useRef(false);
-  const syncBase = useRef<{ syncedAt: string | null; count: number; startedAt: number } | null>(null);
+  const syncBase = useRef<{ syncedAt: string | null; count: number; startedAt: number; auto: boolean; taskId: string | null } | null>(null);
+  // Pull-to-refresh: distance the indicator is pulled open, in px.
+  const [pullY, setPullY] = useState(0);
+  const [pulling, setPulling] = useState(false);
+  const pullYRef = useRef(0);
   const waiting = sync.kind === "waiting";
   const t = STR[lang];
   const dark = modePref === "auto" ? systemDark : modePref === "dark";
-  const accent = calibrateAccent(themeHex, dark);
-  const accentHsl = hexToHsl(accent);
-  const accentText = accentHsl.l > 55 ? "#1c1c1e" : "#ffffff";
+  const accent = dark ? "#0a84ff" : "#007aff";
+  const accentText = "#ffffff";
 
-  useEffect(() => { savePref("usage-lang", lang); }, [lang]);
-  useEffect(() => { savePref("usage-appearance", modePref); }, [modePref]);
-  useEffect(() => { savePref("usage-theme-color", themeHex); }, [themeHex]);
+  // Settings persist in the server DB (owner-only); localStorage is only
+  // a first-paint cache so reopening never flashes or loses them.
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api.getSettings({}),
+    staleTime: Infinity,
+  });
+  const saveSettings = useMutation({
+    mutationFn: (v: { lang: Lang; mode: ModePref; sound: boolean }) => api.saveSettings(v),
+  });
+  const settingsApplied = useRef(false);
+  useEffect(() => {
+    const data = settingsQuery.data;
+    if (!data || settingsApplied.current) return;
+    settingsApplied.current = true;
+    if (data.persisted) {
+      setLang(data.lang);
+      setModePref(data.mode);
+      setSound(data.sound);
+    } else if (data.isOwner) {
+      // First run: seed the server with the current local prefs.
+      saveSettings.mutate({ lang, mode: modePref, sound });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsQuery.data]);
+  useEffect(() => {
+    savePref("usage-lang", lang);
+    savePref("usage-appearance", modePref);
+    savePref("usage-sound", sound ? "on" : "off");
+    if (settingsApplied.current && settingsQuery.data?.isOwner) {
+      saveSettings.mutate({ lang, mode: modePref, sound });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang, modePref, sound]);
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
@@ -424,36 +419,94 @@ export function App() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // While a sync is in flight, poll every 4s until the new snapshot lands;
+  // While a sync is in flight, poll every 2s until the new snapshot lands;
   // otherwise refresh once a minute so the hourly cron shows up on its own.
   const usage = useQuery({
     queryKey: ["usage"],
     queryFn: () => api.getUsage({}),
-    refetchInterval: waiting ? 4000 : 60000,
+    refetchInterval: waiting ? 2000 : 60000,
     refetchOnWindowFocus: true,
   });
   const snap = usage.data?.snapshot ?? null;
   const history = useMemo(() => usage.data?.history ?? [], [usage.data]);
   const snapshotCount = usage.data?.snapshotCount ?? 0;
 
+  const queryClient = useQueryClient();
   const refresh = useMutation({
     mutationFn: () => api.refreshUsage({}),
     onSuccess: (r) => {
-      if (!r.started) {
-        setSync({ kind: "error", code: "startFail", serverMsg: r.message });
-      } else {
-        setSync((prev) => prev.kind === "waiting" ? { kind: "waiting", code: "started" } : prev);
+      if (!r.ok) {
+        // Subscription measurement or task start failed: say so at once
+        // and give the button back, auto or manual.
+        syncBase.current = null;
+        setSync({ kind: "error", code: "startFail", serverMsg: r.message, show: true });
+        return;
       }
+      if (syncBase.current) syncBase.current.taskId = r.taskId;
+      setSync((prev) => prev.kind === "waiting" ? { ...prev, code: "started" } : prev);
     },
-    onError: () => setSync({ kind: "error", code: "startError" }),
+    onError: () => {
+      syncBase.current = null;
+      setSync({ kind: "error", code: "startError", show: true });
+    },
   });
 
   function startSync(auto: boolean) {
     if (waiting || refresh.isPending) return;
-    syncBase.current = { syncedAt: snap?.syncedAt ?? null, count: snapshotCount, startedAt: Date.now() };
-    setSync({ kind: "waiting", code: auto ? "auto" : "manual" });
+    syncBase.current = { syncedAt: snap?.syncedAt ?? null, count: snapshotCount, startedAt: Date.now(), auto, taskId: null };
+    setSync({ kind: "waiting", code: auto ? "auto" : "manual", show: !auto });
     refresh.mutate();
   }
+
+  // Pull-to-refresh: dragging down from the very top opens the indicator
+  // with iOS-style resistance; releasing past the threshold syncs. Native
+  // listeners because touchmove must be non-passive to stop the shell's
+  // own overscroll from fighting the gesture.
+  useEffect(() => {
+    let startY: number | null = null;
+    const atTop = (target: EventTarget | null): boolean => {
+      if (window.scrollY > 0) return false;
+      let el = target instanceof Element ? target : null;
+      while (el && el !== document.body) {
+        if (el.scrollHeight > el.clientHeight && el.scrollTop > 0) return false;
+        el = el.parentElement;
+      }
+      return (document.scrollingElement?.scrollTop ?? 0) <= 0;
+    };
+    const setPull = (y: number) => { pullYRef.current = y; setPullY(y); };
+    const onStart = (e: TouchEvent) => {
+      startY = !waiting && e.touches.length === 1 && atTop(e.target)
+        ? (e.touches[0]?.clientY ?? null)
+        : null;
+    };
+    const onMove = (e: TouchEvent) => {
+      if (startY === null || waiting) return;
+      const dy = (e.touches[0]?.clientY ?? startY) - startY;
+      if (dy <= 0) { setPull(0); setPulling(false); return; }
+      if (!atTop(e.target)) { startY = null; setPull(0); setPulling(false); return; }
+      e.preventDefault();
+      setPulling(true);
+      setPull(Math.min(96, dy * 0.55));
+    };
+    const onEnd = () => {
+      const shouldSync = startY !== null && pullYRef.current >= PULL_THRESHOLD;
+      startY = null;
+      setPulling(false);
+      setPull(0);
+      if (shouldSync) { blip(sound); startSync(false); }
+    };
+    document.addEventListener("touchstart", onStart, { passive: true });
+    document.addEventListener("touchmove", onMove, { passive: false });
+    document.addEventListener("touchend", onEnd);
+    document.addEventListener("touchcancel", onEnd);
+    return () => {
+      document.removeEventListener("touchstart", onStart);
+      document.removeEventListener("touchmove", onMove);
+      document.removeEventListener("touchend", onEnd);
+      document.removeEventListener("touchcancel", onEnd);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting, sound, snap?.syncedAt, snapshotCount]);
 
   // Tick for the countdown / relative time; every second while waiting so
   // the elapsed counter and timeout stay honest.
@@ -462,16 +515,25 @@ export function App() {
     return () => clearInterval(timer);
   }, [waiting]);
 
-  // Open-time auto sync when the snapshot is stale or missing.
+  // Auto-sync once on open (skipped if a snapshot landed within the last
+  // 5 minutes — reopening the page must not spin every time), then keep
+  // an open page fresh: auto-sync again whenever data passes 15 minutes.
   useEffect(() => {
     if (autoRefreshed.current || usage.isPending || usage.error) return;
-    const stale = !snap || Date.now() - new Date(snap.syncedAt).getTime() > 15 * 60 * 1000;
-    if (stale) {
-      autoRefreshed.current = true;
-      startSync(true);
-    }
+    autoRefreshed.current = true;
+    const justSynced = snap && Date.now() - new Date(snap.syncedAt).getTime() < 5 * 60 * 1000;
+    if (!justSynced) startSync(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usage.isPending, usage.error, snap?.syncedAt]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (waiting || document.visibilityState !== "visible" || !snap) return;
+      if (Date.now() - new Date(snap.syncedAt).getTime() > 15 * 60 * 1000) startSync(true);
+    }, 60 * 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting, snap?.syncedAt, snapshotCount]);
 
   // A sync only counts as done when a genuinely newer snapshot appears.
   useEffect(() => {
@@ -484,6 +546,7 @@ export function App() {
     const prev = history.length >= 2 ? history[history.length - 2] : undefined;
     setSync({
       kind: "success",
+      show: !base.auto,
       at: snap.syncedAt,
       deltas: prev ? {
         cloudMb: (snap.cloudUsedGb - prev.cloudUsedGb) * 1024,
@@ -496,128 +559,157 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snap?.syncedAt, snapshotCount]);
 
-  // Never pretend: if no new snapshot lands in 6 minutes, say so.
+  // Never pretend: if no new snapshot lands in 90 seconds, say so and
+  // hand the button back. A late snapshot still flips this to success.
   useEffect(() => {
     if (!waiting || !syncBase.current) return;
     if (now - syncBase.current.startedAt > SYNC_TIMEOUT_MS) {
-      setSync({ kind: "error", code: "timeout", at: snap?.syncedAt ?? null });
+      setSync({ kind: "error", code: "timeout", at: snap?.syncedAt ?? null, show: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [now, waiting]);
 
-  const glass: React.CSSProperties = {
-    background: dark
-      ? `rgba(26,26,32,${Math.max(opacity, 55) / 100})`
-      : `rgba(255,255,255,${opacity / 100})`,
-    backdropFilter: `blur(${blur}px) saturate(160%)`,
-    WebkitBackdropFilter: `blur(${blur}px) saturate(160%)`,
-  };
+  // Fail fast: if the sync task dies or ends without writing a snapshot,
+  // report it immediately instead of waiting out the 90s timeout.
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => {
+      const taskId = syncBase.current?.taskId;
+      if (!taskId) return;
+      void api.getSyncStatus({ taskId }).then((st) => {
+        if (!syncBase.current || syncBase.current.taskId !== taskId) return;
+        if (st.status === "failed" || (st.status === "completed" && st.returnContractStatus === "unsatisfied")) {
+          syncBase.current = null;
+          setSync({ kind: "error", code: "taskFailed", show: true });
+        } else if (st.status === "completed") {
+          void queryClient.invalidateQueries({ queryKey: ["usage"] });
+        }
+      }).catch(() => { /* status poll is best-effort; timeout backstops */ });
+    }, 4000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting]);
+
+  // Status row auto-hides a few seconds after the result lands.
+  useEffect(() => {
+    if ((sync.kind !== "success" && sync.kind !== "error") || !sync.show) return;
+    const timer = setTimeout(() => setSync({ kind: "idle" }), sync.kind === "success" ? 4000 : 8000);
+    return () => clearTimeout(timer);
+  }, [sync]);
+
+  const cardStyle: React.CSSProperties = { background: dark ? "#1c1c1e" : "#ffffff" };
   const elapsedSec = waiting && syncBase.current ? Math.floor((now - syncBase.current.startedAt) / 1000) : 0;
-  const h = accentHsl.h;
-  const pageBg = dark
-    ? `linear-gradient(160deg, hsl(${h} 45% 16%) 0%, #0a0a0f 45%, hsl(${(h + 50) % 360} 40% 13%) 100%)`
-    : `linear-gradient(160deg, hsl(${h} 85% 83%) 0%, hsl(${(h + 40) % 360} 80% 90%) 35%, hsl(${(h + 300) % 360} 70% 89%) 68%, hsl(${(h + 30) % 360} 85% 88%) 100%)`;
+  const pageBg = dark ? "#000000" : "#f2f2f7";
   const vars = {
     "--ink": dark ? "#f5f5f7" : "#1c1c1e",
     "--sub": dark ? "#d1d1d6" : "#3a3a3c",
-    "--dim2": dark ? "#aeaeb2" : "#6e6e73",
-    "--chip": dark ? "rgba(255,255,255,.09)" : "rgba(255,255,255,.4)",
-    "--chip-strong": dark ? "rgba(255,255,255,.18)" : "#ffffff",
-    "--ring": dark ? "rgba(255,255,255,.14)" : "rgba(255,255,255,.6)",
-    "--line": dark ? "rgba(255,255,255,.12)" : "rgba(255,255,255,.5)",
-    "--track": dark ? "rgba(255,255,255,.16)" : "rgba(120,130,150,.25)",
+    "--dim2": dark ? "#98989f" : "#8e8e93",
+    "--chip": dark ? "#2c2c2e" : "#f2f2f7",
+    "--chip-strong": dark ? "#3a3a3c" : "#e5e5ea",
+    "--ring": dark ? "#2c2c2e" : "#e5e5ea",
+    "--line": dark ? "#38383a" : "#e5e5ea",
+    "--track": dark ? "#2c2c2e" : "#e5e5ea",
     "--accent": accent,
     colorScheme: dark ? "dark" : "light",
   } as React.CSSProperties;
 
   return (
-    <div className="min-h-screen text-[var(--ink)] transition-[background] duration-500" style={{ ...vars, background: pageBg }}>
+    <div className="min-h-screen text-[var(--ink)]" style={{ ...vars, background: pageBg }}>
       <SafeAreaTopScrim backgroundColor="transparent" />
-      <main className="mx-auto w-full max-w-2xl px-4 pb-10 pt-2">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-3">
-          <p className="min-w-0 flex-1 basis-44 text-sm leading-snug text-[var(--sub)]">
-            {snap
-              ? <>{t.lastSync} <strong className="tabular-nums">{fmtDateTime(snap.syncedAt, lang, true)}</strong> · {relAgo(snap.syncedAt, now, lang)} · {t.snapshots(snapshotCount)}</>
-              : t.notSynced}
-          </p>
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="flex rounded-full p-1 shadow-sm ring-1 ring-[var(--ring)]" style={glass} role="group" aria-label={t.langAria}>
-              {(["zh", "en"] as const).map((l) => (
-                <button key={l} type="button" aria-label={l === "zh" ? "中文" : "English"} aria-pressed={lang === l}
-                  onClick={() => { blip(sound); setLang(l); }}
-                  className={`min-h-0 rounded-full px-3 py-1 text-sm transition active:scale-95 ${lang === l ? "font-semibold shadow" : "text-[var(--sub)]"}`}
-                  style={lang === l ? { background: accent, color: accentText } : undefined}>
-                  {l === "zh" ? "中" : "EN"}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              aria-label={t.syncAria}
-              disabled={waiting}
-              onClick={() => { blip(sound); startSync(false); }}
-              className="shrink-0 rounded-full px-4 py-2 text-sm font-medium tabular-nums shadow-sm ring-1 ring-[var(--ring)] transition active:scale-95 disabled:opacity-60"
-              style={glass}
+      <main className="mx-auto w-full max-w-2xl px-4 pb-10 pt-1">
+        {/* Pull-to-refresh indicator: opens with the drag, spinner turns
+            with pull distance, snaps shut on release. */}
+        <div aria-hidden="true" className="flex items-center justify-center gap-2 overflow-hidden text-[13px] text-[var(--dim2)]"
+          style={{
+            height: pullY,
+            opacity: Math.min(1, pullY / 36),
+            transition: pulling ? "none" : "height 0.25s ease, opacity 0.25s ease",
+          }}>
+          <PullSpinner progress={Math.min(1, pullY / PULL_THRESHOLD)} spinning={false} />
+          <span>{pullY >= PULL_THRESHOLD ? t.releaseToRefresh : t.pullToRefresh}</span>
+        </div>
+
+        {/* 状态行：平时收起不占位。下拉/点刷新时展开显示进度与结果，
+            完成几秒后自动收起；自动同步静默进行，只有失败才露面。 */}
+        <div aria-hidden={!(sync.kind !== "idle" && sync.show)}
+          className="grid transition-[grid-template-rows,opacity,margin] duration-300 ease-out"
+          style={{
+            gridTemplateRows: sync.kind !== "idle" && sync.show ? "1fr" : "0fr",
+            opacity: sync.kind !== "idle" && sync.show ? 1 : 0,
+            marginBottom: sync.kind !== "idle" && sync.show ? 12 : 0,
+          }}>
+          <div className="overflow-hidden">
+            <div
+              role={sync.kind === "error" ? "alert" : "status"}
+              className="flex min-h-10 items-center gap-2 px-1 text-[13px] leading-5 tabular-nums"
+              style={{
+                color: sync.kind === "success"
+                  ? (dark ? "#30d158" : "#248a3d")
+                  : sync.kind === "error"
+                    ? (dark ? "#ff453a" : "#d70015")
+                    : "var(--dim2)",
+              }}
             >
-              {waiting ? t.syncing(elapsedSec) : t.sync}
-            </button>
+              {waiting
+                ? <PullSpinner progress={1} spinning />
+                : <span aria-hidden="true" className="h-[7px] w-[7px] shrink-0 rounded-full"
+                    style={{ background: sync.kind === "error" ? "#ff3b30" : "#34c759" }} />}
+              <span className="min-w-0 flex-1">
+                {sync.kind === "waiting"
+                  ? `${syncText(sync, t, lang)}${t.waited(elapsedSec)}`
+                  : sync.kind === "idle" ? "" : syncText(sync, t, lang)}
+              </span>
+              {snapshotCount > 0 && <span className="shrink-0 text-[var(--dim2)]">{t.snapshots(snapshotCount)}</span>}
+            </div>
           </div>
         </div>
 
-        {sync.kind !== "idle" && (
-          <p
-            role={sync.kind === "error" ? "alert" : "status"}
-            className="mb-4 rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ring-1 ring-[var(--ring)]"
-            style={{
-              ...glass,
-              background: sync.kind === "success"
-                ? (dark ? "rgba(20,70,38,.72)" : "rgba(209,245,220,.75)")
-                : sync.kind === "error"
-                  ? (dark ? "rgba(90,26,22,.75)" : "rgba(255,220,218,.8)")
-                  : glass.background,
-              color: sync.kind === "error" ? (dark ? "#ffb4ab" : "#8c1d18") : "var(--ink)",
-            }}
-          >
-            {sync.kind === "waiting" ? `⏳ ${syncText(sync, t, lang)}${t.waited(elapsedSec)}` : sync.kind === "success" ? `✅ ${syncText(sync, t, lang)}` : `⚠️ ${syncText(sync, t, lang)}`}
-          </p>
-        )}
-
         {usage.isPending && <p className="py-16 text-center text-[var(--sub)]">{t.loading}</p>}
-        {usage.error && <p className="py-16 text-center text-[#ff453a]">{t.loadFail}</p>}
-        {!usage.isPending && !snap && (
-          <section className="rounded-[28px] p-6 shadow-lg ring-1 ring-[var(--ring)]" style={glass}>
-            <h2 className="text-lg font-semibold">{t.noData}</h2>
+        {usage.error && (
+          <div className="flex flex-col items-center gap-4 py-16">
+            <p className="text-center text-[#ff453a]">{t.loadFail}</p>
+            <RefreshCapsule t={t} waiting={waiting} elapsedSec={elapsedSec}
+              onRefresh={() => { blip(sound); startSync(false); }} />
+          </div>
+        )}
+        {!usage.isPending && !usage.error && !snap && (
+          <section className="rounded-[20px] border border-[var(--ring)] p-5" style={cardStyle}>
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-[17px] font-semibold">{t.noData}</h2>
+              <RefreshCapsule t={t} waiting={waiting} elapsedSec={elapsedSec}
+                onRefresh={() => { blip(sound); startSync(false); }} />
+            </div>
             <p className="mt-2 text-sm text-[var(--sub)]">{t.noDataBody}</p>
           </section>
         )}
 
         {snap && (
           <div className="flex flex-col gap-4">
-            <WeeklyCard snap={snap} glass={glass} now={now} t={t} lang={lang} accent={accent} />
-            <ExtraCard snap={snap} history={history} glass={glass} t={t} lang={lang} accent={accent} />
-            <DeltaCard history={history} glass={glass} now={now} t={t} lang={lang} />
-            <HistoryCard history={history} glass={glass} sound={sound} t={t} lang={lang} accent={accent} />
-            <CloudCard snap={snap} history={history} glass={glass} t={t} lang={lang} accent={accent} />
-            <MediaCard snap={snap} history={history} glass={glass} t={t} lang={lang} />
+            <WeeklyCard snap={snap} cardStyle={cardStyle} now={now} t={t} lang={lang}
+              waiting={waiting} elapsedSec={elapsedSec}
+              onRefresh={() => { blip(sound); startSync(false); }} />
+            <ExtraCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} />
+            <DeltaCard history={history} cardStyle={cardStyle} now={now} t={t} lang={lang} />
+            <HistoryCard history={history} cardStyle={cardStyle} sound={sound} t={t} lang={lang} accent={accent} accentText={accentText} />
+            <CloudCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} dark={dark} />
+            <MediaCard snap={snap} history={history} cardStyle={cardStyle} t={t} lang={lang} />
             <SettingsCard
-              glass={glass} t={t} lang={lang} setLang={setLang}
-              opacity={opacity} setOpacity={setOpacity} blur={blur} setBlur={setBlur}
+              cardStyle={cardStyle} t={t} lang={lang} setLang={setLang}
               sound={sound} setSound={setSound}
-              themeHex={themeHex} setThemeHex={setThemeHex} accent={accent} accentText={accentText}
+              accent={accent} accentText={accentText}
               modePref={modePref} setModePref={setModePref} dark={dark}
             />
             <Footer snap={snap} snapshotCount={snapshotCount} t={t} />
           </div>
         )}
       </main>
-      <style>{`@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}} .rise{animation:rise .55s cubic-bezier(.22,1,.36,1) both} @media (prefers-reduced-motion: reduce){.rise{animation:none}}`}</style>
     </div>
   );
 }
 
-function Card({ glass, title, right, children, delay = 0 }: { glass: React.CSSProperties; title: string; right?: React.ReactNode; children: React.ReactNode; delay?: number }) {
+function Card({ cardStyle, title, right, children }: { cardStyle: React.CSSProperties; title: string; right?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section className="rise rounded-[28px] p-5 shadow-[0_8px_32px_rgba(0,0,0,.18)] ring-1 ring-[var(--ring)]" style={{ ...glass, animationDelay: `${delay}ms` }}>
+    <section className="rounded-[20px] border border-[var(--ring)] p-5" style={cardStyle}>
       <div className="mb-3 flex items-center justify-between gap-3">
         <h2 className="text-[17px] font-semibold">{title}</h2>
         {right}
@@ -631,41 +723,101 @@ function Row({ label, value, strong = false }: { label: string; value: React.Rea
   return (
     <div className="flex items-baseline justify-between gap-3 border-t border-[var(--line)] py-2 text-[15px] first:border-t-0">
       <span className="shrink-0 text-[var(--dim2)]">{label}</span>
-      <span className={`text-right tabular-nums ${strong ? "font-semibold" : "font-medium"}`}>{value}</span>
+      <span className={`text-right tabular-nums ${strong ? "font-medium" : ""}`}>{value}</span>
     </div>
   );
 }
 
-function WeeklyCard({ snap, glass, now, t, lang, accent }: { snap: Snapshot; glass: React.CSSProperties; now: number; t: Str; lang: Lang; accent: string }) {
+/* Red → orange → yellow → green along the arc, like the SideStore widget:
+   color is keyed to the absolute percentage position, so a short arc stays
+   in the red/orange end and a nearly-full one reaches green. */
+const RING_STOPS: [number, [number, number, number]][] = [
+  [0, [255, 59, 48]],
+  [0.3, [255, 149, 0]],
+  [0.55, [255, 204, 0]],
+  [0.78, [126, 211, 33]],
+  [1, [52, 199, 89]],
+];
+function ringColor(t: number): string {
+  const clamped = Math.min(1, Math.max(0, t));
+  for (let i = 1; i < RING_STOPS.length; i++) {
+    const [t1, c1] = RING_STOPS[i] as [number, [number, number, number]];
+    const [t0, c0] = RING_STOPS[i - 1] as [number, [number, number, number]];
+    if (clamped <= t1) {
+      const k = t1 === t0 ? 0 : (clamped - t0) / (t1 - t0);
+      const mix = c0.map((v, j) => Math.round(v + ((c1[j] ?? v) - v) * k));
+      return `rgb(${mix[0]},${mix[1]},${mix[2]})`;
+    }
+  }
+  return "rgb(52,199,89)";
+}
+
+/* Small light-gray capsule refresh, same as the WorkBuddy panel's main
+   card. Fixed width so switching to「同步中 Ns」never shifts the layout. */
+function RefreshCapsule({ t, waiting, elapsedSec, onRefresh }: { t: Str; waiting: boolean; elapsedSec: number; onRefresh: () => void }) {
+  return (
+    <button type="button" aria-label={t.refreshAria} disabled={waiting} onClick={onRefresh}
+      className="flex h-9 w-[7rem] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--chip)] text-sm font-medium tabular-nums text-[var(--ink)] disabled:opacity-70">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
+        strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+        className={waiting ? "animate-spin" : undefined}>
+        <polyline points="23 4 23 10 17 10" />
+        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+      </svg>
+      {waiting ? t.refreshingBtn(elapsedSec) : t.refresh}
+    </button>
+  );
+}
+
+function WeeklyCard({ snap, cardStyle, now, t, lang, waiting, elapsedSec, onRefresh }: {
+  snap: Snapshot; cardStyle: React.CSSProperties; now: number; t: Str; lang: Lang;
+  waiting: boolean; elapsedSec: number; onRefresh: () => void;
+}) {
   const remaining = Math.max(0, 100 - snap.weeklyUsedPct);
   const reset = new Date(snap.resetAt);
   const diffMs = reset.getTime() - now;
   const countdown = diffMs <= 0
     ? t.resetPassed
     : `${t.countdownPrefix} ${t.countdown(Math.floor(diffMs / 86400000), Math.floor((diffMs % 86400000) / 3600000), Math.floor((diffMs % 3600000) / 60000))}`;
-  const r = 52, c = 2 * Math.PI * r;
-  const ringColor = remaining === 0 ? "#ff3b30" : remaining <= 10 ? "#ff9500" : accent;
+  const r = 36, c = 2 * Math.PI * r;
+  const low = remaining <= 20;
+  const statusColor = low ? "#ff3b30" : "#248a3d";
+  // Gradient arc drawn as short segments; pointer dot sits at the arc end.
+  const frac = remaining / 100;
+  const segments = 72;
+  const endAngle = (-90 + frac * 360) * (Math.PI / 180);
+  const dotX = 44 + r * Math.cos(endAngle);
+  const dotY = 44 + r * Math.sin(endAngle);
+  const endColor = ringColor(frac);
   return (
-    <Card glass={glass} title={t.weeklyTitle}
-      right={remaining === 0
-        ? <span className="rounded-full bg-[rgba(255,59,48,.16)] px-3 py-1 text-sm font-medium text-[#ff453a]">{t.usedUp}</span>
-        : remaining <= 10
-          ? <span className="rounded-full bg-[rgba(255,149,0,.18)] px-3 py-1 text-sm font-medium text-[#ff9f0a]">{t.almostOut}</span>
-          : undefined}>
+    <Card cardStyle={cardStyle} title={t.weeklyTitle}
+      right={<RefreshCapsule t={t} waiting={waiting} elapsedSec={elapsedSec} onRefresh={onRefresh} />}>
       <div className="flex items-center gap-5">
         <div className="relative shrink-0" role="img" aria-label={t.weeklyAria(trim(remaining))}>
-          <svg width="132" height="132" viewBox="0 0 132 132">
-            <circle cx="66" cy="66" r={r} fill="none" stroke="var(--track)" strokeWidth="13" />
-            <circle cx="66" cy="66" r={r} fill="none" stroke={ringColor} strokeWidth="13" strokeLinecap="round"
-              strokeDasharray={c} strokeDashoffset={c * (1 - remaining / 100)} transform="rotate(-90 66 66)"
-              style={{ transition: "stroke-dashoffset 1s cubic-bezier(.22,1,.36,1), stroke .4s" }} />
+          <svg width="88" height="88" viewBox="0 0 88 88" style={{ overflow: "visible" }}>
+            <circle cx="44" cy="44" r={r} fill="none" stroke="var(--track)" strokeWidth="8" />
+            {frac > 0 && Array.from({ length: segments }, (_, i) => {
+              const segFrac = frac / segments;
+              const mid = (i + 0.5) * segFrac;
+              return (
+                <circle key={i} cx="44" cy="44" r={r} fill="none" stroke={ringColor(mid)} strokeWidth="8"
+                  strokeDasharray={`${segFrac * c + 0.6} ${c}`}
+                  strokeDashoffset={-i * segFrac * c}
+                  transform="rotate(-90 44 44)" />
+              );
+            })}
+            {frac > 0 && frac < 1 && <circle cx="44" cy={44 - r} r="4" fill={ringColor(0)} />}
+            {/* pointer dot at the percentage position, with a soft halo */}
+            <circle cx={dotX} cy={dotY} r="9" fill={endColor} opacity="0.22" />
+            <circle cx={dotX} cy={dotY} r="4.5" fill="#ffffff"
+              style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.25))" }} />
           </svg>
-          <div className="absolute inset-0 flex items-center justify-center text-[30px] font-bold tabular-nums">{trim(remaining)}%</div>
+          <div className="absolute inset-0 flex items-center justify-center text-[21px] font-medium tabular-nums">{trim(remaining)}<span className="text-[13px] font-medium text-[var(--dim2)]">%</span></div>
         </div>
         <div className="min-w-0">
           <p className="text-sm text-[var(--dim2)]">{snap.hasSubscription ? t.subRemaining : t.freeRemaining}</p>
-          <p className="text-[44px] font-bold leading-tight tabular-nums">{trim(remaining)}<span className="text-[26px]">%</span></p>
-          <p className="text-sm leading-relaxed text-[var(--sub)]">
+          <p className="mt-1 text-[15px] font-medium" style={{ color: statusColor }}>{remaining === 0 ? t.usedUp : low ? t.almostOut : t.plenty}</p>
+          <p className="mt-1 text-sm leading-relaxed tabular-nums text-[var(--sub)]">
             {t.resetAt(reset.toLocaleString(localeOf(lang), { weekday: "short", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" }))}
             <br />{countdown}
           </p>
@@ -695,18 +847,25 @@ function baselineOf(history: HistoryPoint[], now: number): { point: HistoryPoint
   return first ? { point: first, kind: "first" } : undefined;
 }
 
-function ExtraCard({ snap, history, glass, t, lang, accent }: { snap: Snapshot; history: HistoryPoint[]; glass: React.CSSProperties; t: Str; lang: Lang; accent: string }) {
+function ExtraCard({ snap, history, cardStyle, t, lang }: { snap: Snapshot; history: HistoryPoint[]; cardStyle: React.CSSProperties; t: Str; lang: Lang }) {
   const prev = prevOf(history);
   const delta = prev ? snap.extraRemainingTokens - prev.extraRemainingTokens : 0;
   return (
-    <Card glass={glass} title={t.extraTitle} delay={60}
-      right={<span className="text-sm tabular-nums text-[var(--dim2)]">{t.usedPct(trim(snap.extraUsedPct))}</span>}>
+    <Card cardStyle={cardStyle} title={t.extraTitle}
+      right={<span className="text-sm font-medium tabular-nums" style={{ color: snap.extraUsedPct >= 90 ? "#ff3b30" : "#248a3d" }}>{t.usedPct(trim(snap.extraUsedPct))}</span>}>
       <div className="flex flex-wrap items-baseline gap-x-3">
-        <p className="text-[40px] font-bold leading-tight tabular-nums">{fmtTokens(snap.extraRemainingTokens, lang)}</p>
+        <p className="text-[34px] font-medium leading-tight tabular-nums">{fmtTokens(snap.extraRemainingTokens, lang)}</p>
         <p className="text-[15px] text-[var(--sub)]">{t.tokenRemaining}</p>
       </div>
-      <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-[var(--track)]" role="img" aria-label={t.extraBarAria(snap.extraUsedPct)}>
-        <div className="h-full rounded-full transition-all duration-1000" style={{ width: `${Math.min(100, snap.extraUsedPct)}%`, background: accent }} />
+      {/* Remaining-proportion fill, color follows usage green→yellow→red
+          (same scale as the weekly ring): 0% used is a full green bar,
+          the used-up part stays light gray. */}
+      <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[var(--track)]" role="img" aria-label={t.extraBarAria(snap.extraUsedPct)}>
+        <div className="h-full rounded-full transition-[width] duration-500"
+          style={{
+            width: `${Math.max(0, 100 - Math.min(100, snap.extraUsedPct))}%`,
+            background: ringColor(Math.max(0, 100 - snap.extraUsedPct) / 100),
+          }} />
       </div>
       <div className="mt-3">
         <Row label={t.exactRemaining} value={`${snap.extraRemainingTokens.toLocaleString(localeOf(lang))} token`} />
@@ -717,7 +876,7 @@ function ExtraCard({ snap, history, glass, t, lang, accent }: { snap: Snapshot; 
   );
 }
 
-function DeltaCard({ history, glass, now, t, lang }: { history: HistoryPoint[]; glass: React.CSSProperties; now: number; t: Str; lang: Lang }) {
+function DeltaCard({ history, cardStyle, now, t, lang }: { history: HistoryPoint[]; cardStyle: React.CSSProperties; now: number; t: Str; lang: Lang }) {
   const latest = history[history.length - 1];
   const prev = prevOf(history);
   const base = baselineOf(history, now);
@@ -736,7 +895,7 @@ function DeltaCard({ history, glass, now, t, lang }: { history: HistoryPoint[]; 
     mk(t.rowMedia, (hh) => hh.mediaMb, (v) => fmtMb(v));
   }
   return (
-    <Card glass={glass} title={t.deltaTitle} delay={120}>
+    <Card cardStyle={cardStyle} title={t.deltaTitle}>
       {!latest || !prev || !base ? (
         <p className="text-[15px] leading-relaxed text-[var(--sub)]">{t.deltaOnlyOne}</p>
       ) : (
@@ -748,8 +907,8 @@ function DeltaCard({ history, glass, now, t, lang }: { history: HistoryPoint[]; 
             {rows.map((row) => (
               <div key={row.label} className="contents">
                 <span className="border-t border-[var(--line)] pt-2 text-[var(--sub)]">{row.label}</span>
-                <span className="border-t border-[var(--line)] pt-2 text-right font-medium tabular-nums">{row.vsPrev}</span>
-                <span className="border-t border-[var(--line)] pt-2 text-right font-medium tabular-nums">{row.vsBase}</span>
+                <span className="border-t border-[var(--line)] pt-2 text-right tabular-nums">{row.vsPrev}</span>
+                <span className="border-t border-[var(--line)] pt-2 text-right tabular-nums">{row.vsBase}</span>
               </div>
             ))}
           </div>
@@ -762,12 +921,12 @@ function DeltaCard({ history, glass, now, t, lang }: { history: HistoryPoint[]; 
 
 const METRICS = [
   { key: "cloud", labelKey: "metricCloud", color: null, get: (hh: HistoryPoint) => hh.cloudUsedGb, fmt: (v: number) => `${trim2(v)} GiB` },
-  { key: "weekly", labelKey: "metricWeekly", color: "#ff9500", get: (hh: HistoryPoint) => hh.weeklyUsedPct, fmt: (v: number) => `${trim(v)}%` },
-  { key: "extra", labelKey: "metricExtra", color: "#af52de", get: (hh: HistoryPoint) => hh.extraRemainingTokens / 1e8, fmt: (v: number, lang: Lang) => (lang === "en" ? `${trim2(v / 10)}B` : `${trim2(v)} 亿`) },
-  { key: "media", labelKey: "metricMedia", color: "#34c759", get: (hh: HistoryPoint) => hh.imageFiles + hh.videoFiles, fmt: (v: number, lang: Lang) => STR[lang].files(Math.round(v)) },
+  { key: "weekly", labelKey: "metricWeekly", color: "#0a84ff", get: (hh: HistoryPoint) => hh.weeklyUsedPct, fmt: (v: number) => `${trim(v)}%` },
+  { key: "extra", labelKey: "metricExtra", color: "#8e8e93", get: (hh: HistoryPoint) => hh.extraRemainingTokens / 1e8, fmt: (v: number, lang: Lang) => (lang === "en" ? `${trim2(v / 10)}B` : `${trim2(v)} 亿`) },
+  { key: "media", labelKey: "metricMedia", color: "#30d158", get: (hh: HistoryPoint) => hh.imageFiles + hh.videoFiles, fmt: (v: number, lang: Lang) => STR[lang].files(Math.round(v)) },
 ] as const;
 
-function HistoryCard({ history, glass, sound, t, lang, accent }: { history: HistoryPoint[]; glass: React.CSSProperties; sound: boolean; t: Str; lang: Lang; accent: string }) {
+function HistoryCard({ history, cardStyle, sound, t, lang, accent, accentText }: { history: HistoryPoint[]; cardStyle: React.CSSProperties; sound: boolean; t: Str; lang: Lang; accent: string; accentText: string }) {
   const [metricKey, setMetricKey] = useState<(typeof METRICS)[number]["key"]>("cloud");
   const [sel, setSel] = useState<number | null>(null);
   const metric = METRICS.find((m) => m.key === metricKey) ?? METRICS[0];
@@ -783,12 +942,13 @@ function HistoryCard({ history, glass, sound, t, lang, accent }: { history: Hist
   const selPrev = selIdx > 0 ? points[selIdx - 1] : undefined;
   const labelEvery = Math.max(1, Math.ceil(points.length / 6));
   return (
-    <Card glass={glass} title={t.historyTitle} delay={180}>
+    <Card cardStyle={cardStyle} title={t.historyTitle}>
       <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label={t.metricGroupAria}>
         {METRICS.map((m) => (
           <button key={m.key} type="button" aria-label={t[m.labelKey]} aria-pressed={metricKey === m.key}
             onClick={() => { blip(sound); setMetricKey(m.key); setSel(null); }}
-            className={`rounded-full px-3.5 py-1.5 text-sm transition active:scale-95 ${metricKey === m.key ? "bg-[var(--chip-strong)] font-semibold shadow" : "bg-[var(--chip)] text-[var(--sub)]"}`}>
+            className={`rounded-full px-3.5 py-1.5 text-sm ${metricKey === m.key ? "font-medium" : "bg-[var(--chip)] text-[var(--sub)]"}`}
+            style={metricKey === m.key ? { background: accent, color: accentText } : undefined}>
             {t[m.labelKey]}
           </button>
         ))}
@@ -806,10 +966,10 @@ function HistoryCard({ history, glass, sound, t, lang, accent }: { history: Hist
                   aria-label={`${fmtDateTime(p.syncedAt, lang)} ${metricLabel} ${metric.fmt(v, lang)}`}
                   aria-pressed={i === selIdx}
                   onClick={() => { blip(sound); setSel(i); }}
-                  className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1 transition active:scale-y-95">
-                  <span className="w-full max-w-9 rounded-t-md transition-all"
+                  className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1">
+                  <span className="w-full max-w-9 rounded-t-[4px]"
                     style={{ height: `${heightPct}%`, background: metricColor, opacity: i === selIdx ? 1 : 0.42 }} />
-                  <span className={`h-4 text-[10px] tabular-nums ${i === selIdx ? "font-bold" : "text-[var(--dim2)]"}`}>
+                  <span className={`h-4 text-[10px] tabular-nums ${i === selIdx ? "font-semibold" : "text-[var(--dim2)]"}`}>
                     {i % labelEvery === 0 || i === points.length - 1 ? fmtTime(p.syncedAt, lang) : ""}
                   </span>
                 </button>
@@ -817,15 +977,15 @@ function HistoryCard({ history, glass, sound, t, lang, accent }: { history: Hist
             })}
           </div>
           <p className="mt-2 text-[15px] leading-relaxed">
-            <strong className="tabular-nums">{fmtDateTime(selPoint.syncedAt, lang, true)}</strong> · {metricLabel}{" "}
-            <strong className="tabular-nums">{metric.fmt(metric.get(selPoint), lang)}</strong>
+            <span className="font-medium tabular-nums">{fmtDateTime(selPoint.syncedAt, lang, true)}</span> · {metricLabel}{" "}
+            <span className="font-medium tabular-nums">{metric.fmt(metric.get(selPoint), lang)}</span>
             {selPrev && <> · {t.vsPrevPoint} {signed(metric.fmt(Math.abs(metric.get(selPoint) - metric.get(selPrev)), lang), metric.get(selPoint) - metric.get(selPrev), lang)}</>}
           </p>
           <div className="mt-2 grid grid-cols-4 gap-2 text-center text-sm">
             {([[t.latest, values[values.length - 1] ?? 0], [t.min, min], [t.max, max], [t.avg, avg]] as const).map(([label, v]) => (
-              <div key={label} className="rounded-2xl bg-[var(--chip)] px-1 py-2 ring-1 ring-[var(--ring)]">
+              <div key={label} className="rounded-xl bg-[var(--chip)] px-1 py-2">
                 <p className="text-[var(--dim2)]">{label}</p>
-                <p className="mt-0.5 font-semibold tabular-nums">{metric.fmt(v, lang)}</p>
+                <p className="mt-0.5 font-medium tabular-nums">{metric.fmt(v, lang)}</p>
               </div>
             ))}
           </div>
@@ -838,34 +998,38 @@ function HistoryCard({ history, glass, sound, t, lang, accent }: { history: Hist
   );
 }
 
-function CloudCard({ snap, history, glass, t, lang, accent }: { snap: Snapshot; history: HistoryPoint[]; glass: React.CSSProperties; t: Str; lang: Lang; accent: string }) {
+function CloudCard({ snap, history, cardStyle, t, lang, dark }: { snap: Snapshot; history: HistoryPoint[]; cardStyle: React.CSSProperties; t: Str; lang: Lang; dark: boolean }) {
   const remaining = Math.max(0, snap.cloudTotalGb - snap.cloudUsedGb);
   const pct = snap.cloudTotalGb > 0 ? (snap.cloudUsedGb / snap.cloudTotalGb) * 100 : 0;
   const sorted = [...snap.cloudBreakdown].sort((a, b) => b.mb - a.mb);
   const usedMb = snap.cloudUsedGb * 1024;
   const prev = prevOf(history);
   const deltaMb = prev ? (snap.cloudUsedGb - prev.cloudUsedGb) * 1024 : 0;
-  const colors = [accent, ...CLOUD_COLORS];
+  let spare = 0;
+  const colors = sorted.map((b) => cloudColor(b.label, CLOUD_LABEL_COLORS[b.label] ? 0 : spare++, dark));
   return (
-    <Card glass={glass} title={t.cloudTitle} delay={240}>
-      <p className="text-[15px] text-[var(--sub)]">{t.cloudRemaining} <strong className="text-[40px] tabular-nums text-[var(--ink)]">{trim2(remaining)} GiB</strong></p>
+    <Card cardStyle={cardStyle} title={t.cloudTitle}>
+      <p className="text-[15px] text-[var(--sub)]">{t.cloudRemaining} <span className="text-[30px] font-medium tabular-nums text-[var(--ink)]">{trim2(remaining)} <span className="text-[18px] font-medium">GiB</span></span></p>
       <p className="text-sm tabular-nums text-[var(--dim2)]">
         {t.cloudUsedOf(trim2(snap.cloudUsedGb), trim2(snap.cloudTotalGb), trim(pct))}
         {prev && <> · {t.vsLast} {signed(fmtMb(Math.abs(deltaMb)), deltaMb, lang)}</>}
       </p>
-      <div className="mt-3 flex h-3 overflow-hidden rounded-full bg-[var(--track)]" role="img" aria-label={t.cloudAria(trim(pct))}>
+      {/* Segmented bar: each segment's width is that category's share of
+          used space (same % as the list below) and its color matches the
+          square next to the category. */}
+      <div className="mt-3 flex h-3 gap-[2px] overflow-hidden rounded-full bg-[var(--track)]" role="img" aria-label={t.cloudAria(trim(pct))}>
         {sorted.map((b, i) => (
-          <div key={b.label} className="h-full transition-all duration-1000"
-            style={{ width: snap.cloudTotalGb > 0 ? `${(b.mb / (snap.cloudTotalGb * 1024)) * 100}%` : 0, background: colors[i % colors.length] }} />
+          <div key={b.label} className="h-full min-w-0"
+            style={{ width: usedMb > 0 ? `${(b.mb / usedMb) * 100}%` : 0, background: colors[i] }} />
         ))}
       </div>
       <ul className="mt-3 flex flex-col gap-2 text-[15px]">
         {sorted.map((b, i) => (
           <li key={b.label} className="flex items-center gap-2">
-            <span className="h-3 w-3 shrink-0 rounded-[4px]" style={{ background: colors[i % colors.length] }} />
+            <span className="h-3.5 w-3.5 shrink-0 rounded-[5px]" style={{ background: colors[i] }} />
             <span className="min-w-0 truncate text-[var(--sub)]">{b.label}</span>
             <span className="ml-auto shrink-0 tabular-nums text-[var(--dim2)]">{usedMb > 0 ? `${trim((b.mb / usedMb) * 100)}%` : "—"}</span>
-            <span className="w-24 shrink-0 text-right font-medium tabular-nums">{fmtMb(b.mb)}</span>
+            <span className="w-24 shrink-0 text-right tabular-nums">{fmtMb(b.mb)}</span>
           </li>
         ))}
       </ul>
@@ -874,20 +1038,20 @@ function CloudCard({ snap, history, glass, t, lang, accent }: { snap: Snapshot; 
   );
 }
 
-function MediaCard({ snap, history, glass, t, lang }: { snap: Snapshot; history: HistoryPoint[]; glass: React.CSSProperties; t: Str; lang: Lang }) {
+function MediaCard({ snap, history, cardStyle, t, lang }: { snap: Snapshot; history: HistoryPoint[]; cardStyle: React.CSSProperties; t: Str; lang: Lang }) {
   const total = snap.imageFiles + snap.videoFiles;
   const prev = prevOf(history);
   return (
-    <Card glass={glass} title={t.mediaTitle} delay={300}>
+    <Card cardStyle={cardStyle} title={t.mediaTitle}>
       <div className="grid grid-cols-2 gap-3">
-        <div className="rounded-2xl bg-[var(--chip)] p-4 ring-1 ring-[var(--ring)]">
+        <div className="rounded-xl bg-[var(--chip)] p-4">
           <p className="text-sm text-[var(--dim2)]">{t.images}</p>
-          <p className="mt-1 text-[26px] font-bold tabular-nums">{snap.imageFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
+          <p className="mt-1 text-[22px] font-medium tabular-nums">{snap.imageFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
           {prev && <p className="mt-1 text-sm tabular-nums text-[var(--dim2)]">{t.vsLast} {signed(t.files(Math.abs(snap.imageFiles - prev.imageFiles)), snap.imageFiles - prev.imageFiles, lang)}</p>}
         </div>
-        <div className="rounded-2xl bg-[var(--chip)] p-4 ring-1 ring-[var(--ring)]">
+        <div className="rounded-xl bg-[var(--chip)] p-4">
           <p className="text-sm text-[var(--dim2)]">{t.videos}</p>
-          <p className="mt-1 text-[26px] font-bold tabular-nums">{snap.videoFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
+          <p className="mt-1 text-[22px] font-medium tabular-nums">{snap.videoFiles} <span className="text-sm font-medium">{lang === "zh" ? "个" : ""}</span></p>
           {prev && <p className="mt-1 text-sm tabular-nums text-[var(--dim2)]">{t.vsLast} {signed(t.files(Math.abs(snap.videoFiles - prev.videoFiles)), snap.videoFiles - prev.videoFiles, lang)}</p>}
         </div>
       </div>
@@ -905,11 +1069,11 @@ function Segmented<T extends string>({ value, options, onChange, ariaLabel, acce
   value: T; options: { value: T; label: string }[]; onChange: (v: T) => void; ariaLabel: string; accent: string; accentText: string;
 }) {
   return (
-    <div className="flex rounded-full bg-[var(--chip)] p-1 ring-1 ring-[var(--ring)]" role="group" aria-label={ariaLabel}>
+    <div className="flex rounded-full bg-[var(--chip)] p-1" role="group" aria-label={ariaLabel}>
       {options.map((o) => (
         <button key={o.value} type="button" aria-label={o.label} aria-pressed={value === o.value}
           onClick={() => onChange(o.value)}
-          className={`min-h-0 rounded-full px-3.5 py-1.5 text-sm transition active:scale-95 ${value === o.value ? "font-semibold shadow" : "text-[var(--sub)]"}`}
+          className={`min-h-0 rounded-full px-3.5 py-1.5 text-sm ${value === o.value ? "font-medium" : "text-[var(--sub)]"}`}
           style={value === o.value ? { background: accent, color: accentText } : undefined}>
           {o.label}
         </button>
@@ -918,18 +1082,14 @@ function Segmented<T extends string>({ value, options, onChange, ariaLabel, acce
   );
 }
 
-function SettingsCard({ glass, t, lang, setLang, opacity, setOpacity, blur, setBlur, sound, setSound, themeHex, setThemeHex, accent, accentText, modePref, setModePref, dark }: {
-  glass: React.CSSProperties; t: Str; lang: Lang; setLang: (l: Lang) => void;
-  opacity: number; setOpacity: (n: number) => void;
-  blur: number; setBlur: (n: number) => void; sound: boolean; setSound: (b: boolean) => void;
-  themeHex: string; setThemeHex: (hex: string) => void; accent: string; accentText: string;
+function SettingsCard({ cardStyle, t, lang, setLang, sound, setSound, accent, accentText, modePref, setModePref, dark }: {
+  cardStyle: React.CSSProperties; t: Str; lang: Lang; setLang: (l: Lang) => void;
+  sound: boolean; setSound: (b: boolean) => void;
+  accent: string; accentText: string;
   modePref: ModePref; setModePref: (m: ModePref) => void; dark: boolean;
 }) {
-  const [hexText, setHexText] = useState(themeHex);
-  useEffect(() => { setHexText(themeHex); }, [themeHex]);
-  const calibrated = accent !== themeHex;
   return (
-    <Card glass={glass} title={t.settingsTitle} delay={360}>
+    <Card cardStyle={cardStyle} title={t.settingsTitle}>
       <div className="flex items-center justify-between gap-3 text-[15px]">
         <span>{t.appearance}</span>
         <Segmented value={modePref} ariaLabel={t.appearance} accent={accent} accentText={accentText}
@@ -945,55 +1105,13 @@ function SettingsCard({ glass, t, lang, setLang, opacity, setOpacity, blur, setB
           onChange={(l) => { blip(sound); setLang(l); }} />
       </div>
 
-      <p className="mt-4 text-[15px]">{t.themeColor}</p>
-      <div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t.themeColor}>
-        {PRESETS.map((p) => {
-          const selected = themeHex === p.hex;
-          return (
-            <button key={p.hex} type="button" aria-label={lang === "en" ? p.en : p.zh} aria-pressed={selected}
-              onClick={() => { blip(sound); setThemeHex(p.hex); }}
-              className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold text-white shadow-sm transition active:scale-90"
-              style={{ background: p.hex, boxShadow: selected ? `0 0 0 2px var(--chip-strong), 0 0 0 4px ${p.hex}` : undefined }}>
-              {selected ? "✓" : ""}
-            </button>
-          );
-        })}
-      </div>
-      <div className="mt-3 flex items-center gap-2">
-        <span className="text-sm text-[var(--dim2)]">{t.customColor}</span>
-        <input type="color" aria-label={t.pickerAria} value={themeHex}
-          onChange={(e) => setThemeHex(e.target.value)}
-          className="h-9 w-12 shrink-0 cursor-pointer rounded-lg border border-[var(--line)] bg-transparent p-0.5" />
-        <input type="text" aria-label={t.hexAria} value={hexText} spellCheck={false}
-          placeholder="#RRGGBB" maxLength={7}
-          onChange={(e) => {
-            setHexText(e.target.value);
-            const n = normalizeHex(e.target.value);
-            if (n) setThemeHex(n);
-          }}
-          onBlur={() => setHexText(themeHex)}
-          className="min-w-0 flex-1 rounded-xl bg-[var(--chip)] px-3 py-2 font-mono text-sm uppercase tabular-nums ring-1 ring-[var(--ring)] outline-none" />
-        <span className="h-9 w-9 shrink-0 rounded-full shadow-sm ring-1 ring-[var(--ring)]" style={{ background: accent }} aria-hidden="true" />
-      </div>
-      {calibrated && <p className="mt-1.5 text-sm text-[var(--dim2)]">{t.calibrated} · {accent.toUpperCase()}</p>}
-
-      <label htmlFor="opacity" className="mt-4 flex items-center justify-between text-[15px]">
-        <span>{t.opacity}</span><span className="tabular-nums text-[var(--dim2)]">{opacity}%</span>
-      </label>
-      <input id="opacity" aria-label={t.opacity} type="range" min={15} max={90} value={opacity}
-        onChange={(e) => setOpacity(Number(e.target.value))} className="w-full" style={{ accentColor: accent }} />
-      <label htmlFor="blur" className="mt-2 flex items-center justify-between text-[15px]">
-        <span>{t.blur}</span><span className="tabular-nums text-[var(--dim2)]">{blur}px</span>
-      </label>
-      <input id="blur" aria-label={t.blur} type="range" min={0} max={40} value={blur}
-        onChange={(e) => setBlur(Number(e.target.value))} className="w-full" style={{ accentColor: accent }} />
-      <div className="mt-2 flex items-center justify-between text-[15px]">
+      <div className="mt-4 flex items-center justify-between text-[15px]">
         <span>{t.sound}</span>
         <button type="button" role="switch" aria-checked={sound} aria-label={t.sound}
           onClick={() => { setSound(!sound); blip(!sound); }}
-          className="h-8 w-14 rounded-full p-1 transition"
-          style={{ background: sound ? accent : "var(--track)" }}>
-          <span className={`block h-6 w-6 rounded-full bg-white shadow transition-transform ${sound ? "translate-x-6" : ""}`} />
+          className="h-8 w-14 rounded-full p-1"
+          style={{ background: sound ? "#34c759" : "var(--track)" }}>
+          <span className={`block h-6 w-6 rounded-full bg-white transition-transform ${sound ? "translate-x-6" : ""}`} />
         </button>
       </div>
     </Card>
