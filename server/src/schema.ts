@@ -17,6 +17,17 @@ export const snapshots = sqliteTable("snapshots", {
   plans: text("plans").notNull().default("[]"),
 });
 
+// One-time sync tokens: refreshUsage (owner only) mints one and hands it
+// to the spawned sync task, whose saveSnapshot callback runs with no
+// viewer. Only the SHA-256 hash is stored; a token is single-use and
+// expires in 10 minutes, so a viewer-less caller without a fresh token
+// cannot forge a snapshot.
+export const syncTokens = sqliteTable("sync_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  usedAt: integer("used_at", { mode: "timestamp_ms" }),
+});
+
 // Owner's appearance settings, persisted server-side so they survive
 // webview cache clears and device changes. Singleton row id=1.
 export const settings = sqliteTable("settings", {
