@@ -4,6 +4,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+// Before rendering: stamps the device target on <html> (see spaceTarget.ts).
+import { spaceView } from "./spaceTarget";
+import { Widget } from "./Widget";
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
@@ -17,11 +20,14 @@ if (!rootEl) {
 // `.hatch-space-root[data-hatch-space-root]` to apply mobile safe-area
 // insets (notches, gesture bars, etc.), correct viewport sizing, and the
 // hosting header/chrome offsets — dropping either breaks layout silently.
+//
+// The host opens the widget with `#hatch_view=widget`; it renders in the same
+// frame as the app, in place of it.
 createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        <App />
+        {spaceView === "widget" ? <Widget /> : <App />}
       </div>
     </QueryClientProvider>
   </StrictMode>,
