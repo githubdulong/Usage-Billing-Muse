@@ -8,9 +8,9 @@
 
 **Weekly quota, extra credit, cloud storage and media stats at a glance — all measured, never sample data.**
 
-![UI](https://img.shields.io/badge/UI-Liquid_Glass-ff9500?style=flat-square)
+![UI](https://img.shields.io/badge/UI-Flat_iOS_Black%2FWhite-1c1c1e?style=flat-square)
 ![Bilingual](https://img.shields.io/badge/语言-中文_/_EN-34c759?style=flat-square)
-![Theme](https://img.shields.io/badge/主题-自选色_+_明暗自动-af52de?style=flat-square)
+![Theme](https://img.shields.io/badge/外观-明暗跟随系统-8e8e93?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-5ac8fa?style=flat-square)
 
 [中文](#-中文) · [English](#-english)
@@ -23,7 +23,7 @@
 
 ### 这是什么
 
-一个运行在 **Muse Space** 里的用量与账单面板：液态玻璃 UI，打开自动同步，点「同步」实时重测。数据由你自己的 Muse 同步任务实测后写入 Space 的快照表——**不用填任何接口地址或密码**，也没有第三方服务。
+一个运行在 **Muse Space** 里的用量与账单面板：黑白扁平 iOS 原生风 UI（系统灰底白卡 / 纯黑深色、无拟物无渐变），打开自动同步，也可下拉刷新或点小「刷新」胶囊实时重测。数据由你自己的 Muse 同步任务实测后写入 Space 的快照表——**不用填任何接口地址或密码**，也没有第三方服务。
 
 ### 功能
 
@@ -37,11 +37,11 @@
 | 📈 历史趋势 | 云空间/周额度/额外额度/媒体文件四指标，点选切换 |
 | 🔄 真实刷新 | 同步中每 4 秒轮询，新快照落地才报完成并显示变化；超时/失败明确报错，不假装成功 |
 
-- 🎨 **主题色自选**：10 个色块预设 + 取色器/填 `#RRGGBB` 色值，全站跟随换色，过浅/过深自动校准
+- ⚫ **黑白扁平 iOS 风**：精致克制、无拟物无 AI 痕迹；已去掉主题色选择器，渐变百分比圈 + 指针点、云空间分类一类一色
 - 🌙 **明暗自动适配**：默认实时跟随系统，另有浅色/深色手动档
 - 🌐 **中英双语**：顶栏中 / EN 一键切换，全界面覆盖
-- 🫧 **液态玻璃**：透明度与模糊可调，轻音效可开关
-- 🔐 **零凭据**：不填接口、不填密码；主题/明暗/语言只存本机
+- 🔄 **自动/下拉刷新**：打开自动同步、下拉刷新、主卡小刷新胶囊，同步状态行完成后自动隐藏
+- 🔐 **零凭据**：不填接口、不填密码；明暗/语言持久化保存在 Space 自己的数据库（仅所有者可读），不靠浏览器缓存
 
 ### 数据从哪来（如实说明）
 
@@ -58,7 +58,7 @@
 
 1. **建 Space**：把本仓库发给你的 Muse，说：`按这个源码建 Space，名字 用量与账单`。
 2. **首次打开**：页面会自动同步一次，等新快照落地即显示你的真实数据；之后每小时静默刷新，也可随时点「同步」重测。
-3. **个性化**：外观区选主题色、明暗档位，顶栏切中/EN，都只存本机。
+3. **个性化**：外观区选明暗档位与中/EN 语言，持久化存 Space 数据库。
 
 ### 说明
 
@@ -71,7 +71,7 @@
 
 ### What is this
 
-A usage & billing dashboard that runs as a **Muse Space**: liquid-glass UI, auto-sync on open, tap Sync to re-measure live. Data is measured by your own Muse sync task and written into the Space's snapshot table — **no API endpoint or password to fill in**, no third-party service.
+A usage & billing dashboard that runs as a **Muse Space**: flat black/white iOS-native UI, auto-sync on open, pull-to-refresh or tap the small Refresh pill to re-measure live. Data is measured by your own Muse sync task and written into the Space's snapshot table — **no API endpoint or password to fill in**, no third-party service.
 
 ### Features
 
@@ -85,11 +85,11 @@ A usage & billing dashboard that runs as a **Muse Space**: liquid-glass UI, auto
 | 📈 History trends | Storage / weekly quota / extra credit / media files, tap to switch |
 | 🔄 Honest refresh | Polls every 4s while syncing; only reports done when a new snapshot lands, with a change summary; timeouts/failures are reported, never faked |
 
-- 🎨 **Custom theme color**: 10 presets + color picker / `#RRGGBB` input, applied site-wide, auto-calibrated for readability
+- ⚫ **Flat black/white iOS style**: theme-color picker removed; gradient percentage ring with pointer dot, per-category storage colors
 - 🌙 **Auto light/dark**: follows the system in real time by default, with manual light/dark options
 - 🌐 **Bilingual**: 中 / EN toggle in the header, full UI coverage
-- 🫧 **Liquid glass**: adjustable opacity and blur, optional subtle sounds
-- 🔐 **Zero credentials**: nothing to configure; theme/mode/language stay on your device
+- 🔄 **Auto / pull-to-refresh**: syncs on open, pull down to refresh, status line auto-hides when done
+- 🔐 **Zero credentials**: nothing to configure; mode/language persist in the Space database (owner-only), not browser cache
 
 ### Where the data comes from (honestly)
 
@@ -106,7 +106,7 @@ There is no separate token ledger, so no today-usage or per-chat split is shown,
 
 1. **Create the Space**: send this repo to your Muse and say: `Build a Space from this source, name it Usage & Billing`.
 2. **First open**: it syncs once automatically; your real data appears when the first snapshot lands. It then refreshes hourly, or tap Sync anytime.
-3. **Personalize**: pick a theme color and light/dark mode in Appearance, toggle 中/EN in the header — all stored locally.
+3. **Personalize**: pick light/dark mode and 中/EN language in Appearance — persisted in the Space database.
 
 ### Notes
 
